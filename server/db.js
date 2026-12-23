@@ -57,11 +57,32 @@ db.exec(`
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     ip_address TEXT,
     user_agent TEXT,
+    is_seb INTEGER NOT NULL DEFAULT 0,
+    seb_exam_code TEXT,
+    seb_simulated INTEGER NOT NULL DEFAULT 0,
+    seb_quit_token TEXT,
+    seb_version TEXT,
+    revoked_reason TEXT,
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
   );
 
   CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+  CREATE TABLE IF NOT EXISTS seb_launch_tokens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    config_token TEXT UNIQUE NOT NULL,
+    handoff_token TEXT UNIQUE NOT NULL,
+    quit_token TEXT UNIQUE NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    exam_code TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    consumed_at TEXT,
+    revoked INTEGER NOT NULL DEFAULT 0
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_seb_launch_user ON seb_launch_tokens(user_id, created_at DESC);
 
   CREATE TABLE IF NOT EXISTS exam_settings (
     id INTEGER PRIMARY KEY CHECK(id = 1),
@@ -76,8 +97,33 @@ db.exec(`
     max_violations INTEGER NOT NULL DEFAULT 3,
     daily_attempt_limit INTEGER NOT NULL DEFAULT 1,
     allowed_exam_codes TEXT NOT NULL DEFAULT '["101","102","201","202","301","302","25101","25102"]',
+    seb_mode TEXT NOT NULL DEFAULT 'required',
+    seb_execution_mode TEXT NOT NULL DEFAULT 'simulated',
+    seb_min_win_version TEXT NOT NULL DEFAULT '3.10.3',
+    seb_min_mac_version TEXT NOT NULL DEFAULT '3.7.2',
+    seb_quit_password TEXT NOT NULL DEFAULT 'SEB@2026',
+    auto_assign_enabled INTEGER NOT NULL DEFAULT 0,
+    auto_assign_interval_hours INTEGER NOT NULL DEFAULT 2,
+    auto_assign_exam_pool TEXT NOT NULL DEFAULT '["101","102","201","202","301","302","25101","25102"]',
+    auto_assign_mode TEXT NOT NULL DEFAULT 'per_student',
+    auto_assign_grant_attempts INTEGER NOT NULL DEFAULT 1,
+    auto_assign_last_run_at TEXT,
     updated_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS auto_assign_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trigger_source TEXT NOT NULL,
+    interval_hours INTEGER NOT NULL,
+    mode TEXT NOT NULL,
+    exam_pool_json TEXT NOT NULL,
+    updated_users_count INTEGER NOT NULL DEFAULT 0,
+    granted_attempts INTEGER NOT NULL DEFAULT 0,
+    distribution_json TEXT NOT NULL DEFAULT '{}',
+    executed_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_auto_assign_logs_time ON auto_assign_logs(executed_at DESC);
 
   CREATE TABLE IF NOT EXISTS user_daily_bonuses (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -154,6 +200,59 @@ function runMigrations() {
   }
   if (!settingsCols.has('default_exam_mode')) {
     db.exec(`ALTER TABLE exam_settings ADD COLUMN default_exam_mode TEXT NOT NULL DEFAULT 'exam';`);
+  }
+  if (!settingsCols.has('seb_mode')) {
+    db.exec(`ALTER TABLE exam_settings ADD COLUMN seb_mode TEXT NOT NULL DEFAULT 'required';`);
+  }
+  if (!settingsCols.has('seb_execution_mode')) {
+    db.exec(`ALTER TABLE exam_settings ADD COLUMN seb_execution_mode TEXT NOT NULL DEFAULT 'simulated';`);
+  }
+  if (!settingsCols.has('seb_min_win_version')) {
+    db.exec(`ALTER TABLE exam_settings ADD COLUMN seb_min_win_version TEXT NOT NULL DEFAULT '3.10.3';`);
+  }
+  if (!settingsCols.has('seb_min_mac_version')) {
+    db.exec(`ALTER TABLE exam_settings ADD COLUMN seb_min_mac_version TEXT NOT NULL DEFAULT '3.7.2';`);
+  }
+  if (!settingsCols.has('seb_quit_password')) {
+    db.exec(`ALTER TABLE exam_settings ADD COLUMN seb_quit_password TEXT NOT NULL DEFAULT 'SEB@2026';`);
+  }
+  if (!settingsCols.has('auto_assign_enabled')) {
+    db.exec(`ALTER TABLE exam_settings ADD COLUMN auto_assign_enabled INTEGER NOT NULL DEFAULT 0;`);
+  }
+  if (!settingsCols.has('auto_assign_interval_hours')) {
+    db.exec(`ALTER TABLE exam_settings ADD COLUMN auto_assign_interval_hours INTEGER NOT NULL DEFAULT 2;`);
+  }
+  if (!settingsCols.has('auto_assign_exam_pool')) {
+    db.exec(`ALTER TABLE exam_settings ADD COLUMN auto_assign_exam_pool TEXT NOT NULL DEFAULT '["101","102","201","202","301","302","25101","25102"]';`);
+  }
+  if (!settingsCols.has('auto_assign_mode')) {
+    db.exec(`ALTER TABLE exam_settings ADD COLUMN auto_assign_mode TEXT NOT NULL DEFAULT 'per_student';`);
+  }
+  if (!settingsCols.has('auto_assign_grant_attempts')) {
+    db.exec(`ALTER TABLE exam_settings ADD COLUMN auto_assign_grant_attempts INTEGER NOT NULL DEFAULT 1;`);
+  }
+  if (!settingsCols.has('auto_assign_last_run_at')) {
+    db.exec(`ALTER TABLE exam_settings ADD COLUMN auto_assign_last_run_at TEXT;`);
+  }
+
+  const sessionCols = new Set(db.prepare(`PRAGMA table_info(sessions)`).all().map((c) => c.name));
+  if (!sessionCols.has('is_seb')) {
+    db.exec(`ALTER TABLE sessions ADD COLUMN is_seb INTEGER NOT NULL DEFAULT 0;`);
+  }
+  if (!sessionCols.has('seb_exam_code')) {
+    db.exec(`ALTER TABLE sessions ADD COLUMN seb_exam_code TEXT;`);
+  }
+  if (!sessionCols.has('seb_simulated')) {
+    db.exec(`ALTER TABLE sessions ADD COLUMN seb_simulated INTEGER NOT NULL DEFAULT 0;`);
+  }
+  if (!sessionCols.has('seb_quit_token')) {
+    db.exec(`ALTER TABLE sessions ADD COLUMN seb_quit_token TEXT;`);
+  }
+  if (!sessionCols.has('seb_version')) {
+    db.exec(`ALTER TABLE sessions ADD COLUMN seb_version TEXT;`);
+  }
+  if (!sessionCols.has('revoked_reason')) {
+    db.exec(`ALTER TABLE sessions ADD COLUMN revoked_reason TEXT;`);
   }
 
   const attemptCols = new Set(db.prepare(`PRAGMA table_info(attempts)`).all().map((c) => c.name));
@@ -284,9 +383,11 @@ function parseAllowedExamCodes(raw) {
   return [...VALID_EXAM_CODES];
 }
 
-export function getExamSettings() {
+export function getExamSettings({ includeSecrets = false } = {}) {
   const row = db.prepare(`SELECT * FROM exam_settings WHERE id = 1`).get();
-  return {
+  const sebMode = ['off', 'recommended', 'required'].includes(row.seb_mode) ? row.seb_mode : 'off';
+  const sebExecutionMode = row.seb_execution_mode === 'real' ? 'real' : 'simulated';
+  const out = {
     contestTitle: row.contest_title,
     isExamOpen: Boolean(row.is_exam_open),
     durationMinutes: row.duration_minutes,
@@ -298,8 +399,23 @@ export function getExamSettings() {
     maxViolations: row.max_violations,
     dailyAttemptLimit: Number(row.daily_attempt_limit ?? 1),
     allowedExamCodes: parseAllowedExamCodes(row.allowed_exam_codes),
+    sebMode,
+    sebExecutionMode,
+    sebMinWinVersion: row.seb_min_win_version || '3.10.3',
+    sebMinMacVersion: row.seb_min_mac_version || '3.7.2',
+    hasSebQuitPassword: Boolean(row.seb_quit_password),
+    autoAssignEnabled: Boolean(row.auto_assign_enabled),
+    autoAssignIntervalHours: Number(row.auto_assign_interval_hours || 2),
+    autoAssignExamPool: parseAllowedExamCodes(row.auto_assign_exam_pool),
+    autoAssignMode: row.auto_assign_mode === 'same_for_all' ? 'same_for_all' : 'per_student',
+    autoAssignGrantAttempts: Number(row.auto_assign_grant_attempts ?? 1),
+    autoAssignLastRunAt: row.auto_assign_last_run_at || null,
     updatedAt: row.updated_at,
   };
+  if (includeSecrets) {
+    out.sebQuitPassword = row.seb_quit_password || 'SEB@2026';
+  }
+  return out;
 }
 
 export function getAllowedExamsForUser(userRow, settings = getExamSettings()) {
@@ -322,7 +438,7 @@ export function getAllowedExamsForUser(userRow, settings = getExamSettings()) {
 }
 
 export function updateExamSettings(patch = {}) {
-  const cur = getExamSettings();
+  const cur = getExamSettings({ includeSecrets: true });
   const nextAllowed = Array.isArray(patch.allowedExamCodes)
     ? VALID_EXAM_CODES.filter((c) => patch.allowedExamCodes.includes(c))
     : cur.allowedExamCodes;
@@ -331,6 +447,50 @@ export function updateExamSettings(patch = {}) {
     patch.defaultExamMode === 'practice' || patch.defaultExamMode === 'exam'
       ? patch.defaultExamMode
       : cur.defaultExamMode;
+
+  const nextSebMode = ['off', 'recommended', 'required'].includes(patch.sebMode)
+    ? patch.sebMode
+    : cur.sebMode;
+
+  const nextSebExec =
+    patch.sebExecutionMode === 'real' || patch.sebExecutionMode === 'simulated'
+      ? patch.sebExecutionMode
+      : cur.sebExecutionMode;
+
+  const nextSebMinWin =
+    typeof patch.sebMinWinVersion === 'string' && /^\d+(\.\d+){1,3}$/.test(patch.sebMinWinVersion.trim())
+      ? patch.sebMinWinVersion.trim()
+      : cur.sebMinWinVersion;
+
+  const nextSebMinMac =
+    typeof patch.sebMinMacVersion === 'string' && /^\d+(\.\d+){1,3}$/.test(patch.sebMinMacVersion.trim())
+      ? patch.sebMinMacVersion.trim()
+      : cur.sebMinMacVersion;
+
+  const nextSebQuitPassword =
+    typeof patch.sebQuitPassword === 'string' && patch.sebQuitPassword.trim()
+      ? patch.sebQuitPassword.trim().slice(0, 64)
+      : cur.sebQuitPassword || 'SEB@2026';
+
+  const ALLOWED_INTERVALS = [1, 2, 3, 4, 6, 8, 12, 24];
+  const rawInterval = Number(patch.autoAssignIntervalHours);
+  const nextAutoInterval = ALLOWED_INTERVALS.includes(rawInterval)
+    ? rawInterval
+    : cur.autoAssignIntervalHours || 2;
+
+  const nextAutoPool = Array.isArray(patch.autoAssignExamPool)
+    ? VALID_EXAM_CODES.filter((c) => patch.autoAssignExamPool.includes(c))
+    : cur.autoAssignExamPool;
+
+  const nextAutoMode =
+    patch.autoAssignMode === 'same_for_all' || patch.autoAssignMode === 'per_student'
+      ? patch.autoAssignMode
+      : cur.autoAssignMode;
+
+  const nextAutoGrant =
+    patch.autoAssignGrantAttempts !== undefined && Number.isFinite(Number(patch.autoAssignGrantAttempts))
+      ? Math.max(0, Math.min(20, Math.round(Number(patch.autoAssignGrantAttempts))))
+      : cur.autoAssignGrantAttempts;
 
   const next = {
     contestTitle: typeof patch.contestTitle === 'string' && patch.contestTitle.trim() ? patch.contestTitle.trim() : cur.contestTitle,
@@ -351,6 +511,17 @@ export function updateExamSettings(patch = {}) {
         ? Math.max(0, Math.min(100, Math.round(Number(patch.dailyAttemptLimit))))
         : cur.dailyAttemptLimit,
     allowedExamCodes: nextAllowed,
+    sebMode: nextSebMode,
+    sebExecutionMode: nextSebExec,
+    sebMinWinVersion: nextSebMinWin,
+    sebMinMacVersion: nextSebMinMac,
+    sebQuitPassword: nextSebQuitPassword,
+    autoAssignEnabled:
+      typeof patch.autoAssignEnabled === 'boolean' ? patch.autoAssignEnabled : cur.autoAssignEnabled,
+    autoAssignIntervalHours: nextAutoInterval,
+    autoAssignExamPool: nextAutoPool.length > 0 ? nextAutoPool : [...VALID_EXAM_CODES],
+    autoAssignMode: nextAutoMode,
+    autoAssignGrantAttempts: nextAutoGrant,
     updatedAt: new Date().toISOString(),
   };
 
@@ -367,6 +538,16 @@ export function updateExamSettings(patch = {}) {
         max_violations = ?,
         daily_attempt_limit = ?,
         allowed_exam_codes = ?,
+        seb_mode = ?,
+        seb_execution_mode = ?,
+        seb_min_win_version = ?,
+        seb_min_mac_version = ?,
+        seb_quit_password = ?,
+        auto_assign_enabled = ?,
+        auto_assign_interval_hours = ?,
+        auto_assign_exam_pool = ?,
+        auto_assign_mode = ?,
+        auto_assign_grant_attempts = ?,
         updated_at = ?
     WHERE id = 1
   `).run(
@@ -381,9 +562,19 @@ export function updateExamSettings(patch = {}) {
     next.maxViolations,
     next.dailyAttemptLimit,
     JSON.stringify(next.allowedExamCodes),
+    next.sebMode,
+    next.sebExecutionMode,
+    next.sebMinWinVersion,
+    next.sebMinMacVersion,
+    next.sebQuitPassword,
+    next.autoAssignEnabled ? 1 : 0,
+    next.autoAssignIntervalHours,
+    JSON.stringify(next.autoAssignExamPool),
+    next.autoAssignMode,
+    next.autoAssignGrantAttempts,
     next.updatedAt
   );
-  return getExamSettings();
+  return getExamSettings({ includeSecrets: true });
 }
 
 // --- Daily Attempt Quota & Admin Bonus ---
@@ -669,36 +860,242 @@ export function shuffleExamAssignments({ examCodes = [], onlyUnassigned = false 
   return { updatedCount: shuffled.length, distribution };
 }
 
-// --- Sessions ---
+// --- Scheduled Auto-Assign Random Exam + Grant Attempts ---
 
-export function createSession(userId, { ipAddress = '', userAgent = '', ttlHours = 12, singleSession = false } = {}) {
+export function runAutoAssignRound({
+  triggerSource = 'cron',
+  examPool = null,
+  mode = null,
+  grantAttempts = null,
+} = {}) {
+  const settings = getExamSettings();
+  const rawPool = Array.isArray(examPool) && examPool.length > 0 ? examPool : settings.autoAssignExamPool;
+  const pool = [...new Set((rawPool || []).map(String))].filter((c) => VALID_EXAM_CODES.includes(c));
+  const finalPool = pool.length > 0 ? pool : [...VALID_EXAM_CODES];
+  const effectiveMode =
+    mode === 'same_for_all' || mode === 'per_student' ? mode : settings.autoAssignMode || 'per_student';
+  const effectiveGrant =
+    grantAttempts !== null && grantAttempts !== undefined && Number.isFinite(Number(grantAttempts))
+      ? Math.max(0, Math.min(20, Math.round(Number(grantAttempts))))
+      : Math.max(0, Math.min(20, Number(settings.autoAssignGrantAttempts ?? 1)));
+
+  const students = db
+    .prepare(`SELECT id, username, assigned_exam_code FROM users WHERE role = 'student' AND is_active = 1 ORDER BY id ASC`)
+    .all();
+
+  const updUser = db.prepare(`UPDATE users SET assigned_exam_code = ? WHERE id = ?`);
+  const distribution = {};
+  const dateKey = getDateKey();
+  const nowIso = new Date().toISOString();
+
+  // If same_for_all, choose 1 random exam (avoiding immediately repeating the last same_for_all exam when pool > 1)
+  let sharedExamCode = null;
+  if (effectiveMode === 'same_for_all') {
+    const lastLog = db
+      .prepare(`SELECT distribution_json FROM auto_assign_logs WHERE mode = 'same_for_all' ORDER BY id DESC LIMIT 1`)
+      .get();
+    let prevShared = null;
+    if (lastLog?.distribution_json) {
+      try {
+        const keys = Object.keys(JSON.parse(lastLog.distribution_json));
+        if (keys.length === 1) prevShared = keys[0];
+      } catch {
+        // ignore
+      }
+    }
+    const candidates = finalPool.length > 1 && prevShared ? finalPool.filter((c) => c !== prevShared) : finalPool;
+    sharedExamCode = candidates[crypto.randomInt(candidates.length)];
+  }
+
+  for (const stu of students) {
+    let chosenCode = sharedExamCode;
+    if (!chosenCode) {
+      const candidates =
+        finalPool.length > 1 && stu.assigned_exam_code
+          ? finalPool.filter((c) => c !== stu.assigned_exam_code)
+          : finalPool;
+      chosenCode = candidates[crypto.randomInt(candidates.length)];
+    }
+
+    updUser.run(chosenCode, stu.id);
+    distribution[chosenCode] = (distribution[chosenCode] || 0) + 1;
+
+    if (effectiveGrant > 0) {
+      grantDailyAttempts(stu.id, effectiveGrant, dateKey);
+    }
+  }
+
+  db.prepare(`UPDATE exam_settings SET auto_assign_last_run_at = ?, updated_at = ? WHERE id = 1`).run(nowIso, nowIso);
+
+  const ins = db.prepare(`
+    INSERT INTO auto_assign_logs (
+      trigger_source, interval_hours, mode, exam_pool_json,
+      updated_users_count, granted_attempts, distribution_json, executed_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    triggerSource === 'manual' ? 'manual' : 'cron',
+    settings.autoAssignIntervalHours || 2,
+    effectiveMode,
+    JSON.stringify(finalPool),
+    students.length,
+    effectiveGrant,
+    JSON.stringify(distribution),
+    nowIso
+  );
+
+  const log = formatAutoAssignLogRow(
+    db.prepare(`SELECT * FROM auto_assign_logs WHERE id = ?`).get(ins.lastInsertRowid)
+  );
+
+  return {
+    ok: true,
+    updatedUsersCount: students.length,
+    grantedAttempts: effectiveGrant,
+    distribution,
+    executedAt: nowIso,
+    log,
+  };
+}
+
+function formatAutoAssignLogRow(row) {
+  if (!row) return null;
+  let examPool = [];
+  let distribution = {};
+  try {
+    examPool = JSON.parse(row.exam_pool_json || '[]');
+  } catch {
+    examPool = [];
+  }
+  try {
+    distribution = JSON.parse(row.distribution_json || '{}');
+  } catch {
+    distribution = {};
+  }
+  return {
+    id: row.id,
+    triggerSource: row.trigger_source,
+    intervalHours: row.interval_hours,
+    mode: row.mode,
+    examPool,
+    updatedUsersCount: row.updated_users_count,
+    grantedAttempts: row.granted_attempts,
+    distribution,
+    executedAt: row.executed_at,
+  };
+}
+
+export function listAutoAssignLogs(limit = 20) {
+  return db
+    .prepare(`SELECT * FROM auto_assign_logs ORDER BY id DESC LIMIT ?`)
+    .all(Math.max(1, Math.min(100, Number(limit) || 20)))
+    .map(formatAutoAssignLogRow);
+}
+
+// --- Sessions & Safe Exam Browser (SEB) ---
+
+export function createSession(
+  userId,
+  {
+    ipAddress = '',
+    userAgent = '',
+    ttlHours = 12,
+    singleSession = false,
+    isSeb = false,
+    sebExamCode = null,
+    sebSimulated = false,
+    sebQuitToken = null,
+    sebVersion = null,
+  } = {}
+) {
   const now = new Date();
   const expiresAt = new Date(now.getTime() + ttlHours * 3600 * 1000).toISOString();
   const token = crypto.randomBytes(32).toString('hex');
 
-  if (singleSession) {
-    db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(userId);
+  if (isSeb) {
+    // Opening a new SEB session invalidates any previous SEB session for this user (Page 5 & 16)
+    db.prepare(`
+      UPDATE sessions
+      SET revoked_reason = 'SEB_REPLACED'
+      WHERE user_id = ? AND is_seb = 1 AND revoked_reason IS NULL
+    `).run(userId);
+  } else if (singleSession) {
+    // Normal login only kicks previous non-SEB sessions; or kick all non-revoked normal sessions
+    db.prepare(`DELETE FROM sessions WHERE user_id = ? AND is_seb = 0`).run(userId);
   }
+
   db.prepare(`
-    INSERT INTO sessions (token, user_id, ip_address, user_agent, created_at, expires_at)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(token, userId, String(ipAddress || ''), String(userAgent || '').slice(0, 250), now.toISOString(), expiresAt);
+    INSERT INTO sessions (
+      token, user_id, ip_address, user_agent,
+      is_seb, seb_exam_code, seb_simulated, seb_quit_token, seb_version, revoked_reason,
+      created_at, expires_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+  `).run(
+    token,
+    userId,
+    String(ipAddress || ''),
+    String(userAgent || '').slice(0, 250),
+    isSeb ? 1 : 0,
+    sebExamCode ? String(sebExamCode) : null,
+    sebSimulated ? 1 : 0,
+    sebQuitToken || null,
+    sebVersion || null,
+    now.toISOString(),
+    expiresAt
+  );
 
   db.prepare(`UPDATE users SET last_login_at = ? WHERE id = ?`).run(now.toISOString(), userId);
   return { token, expiresAt };
 }
 
-export function getSessionUser(token) {
+export function getSessionContext(token) {
   if (!token) return null;
   const nowIso = new Date().toISOString();
   const row = db.prepare(`
-    SELECT u.*, s.expires_at AS session_expires_at
+    SELECT
+      u.*,
+      s.expires_at AS session_expires_at,
+      s.is_seb AS session_is_seb,
+      s.seb_exam_code AS session_seb_exam_code,
+      s.seb_simulated AS session_seb_simulated,
+      s.seb_quit_token AS session_seb_quit_token,
+      s.seb_version AS session_seb_version,
+      s.revoked_reason AS session_revoked_reason
     FROM sessions s
     JOIN users u ON u.id = s.user_id
-    WHERE s.token = ? AND s.expires_at > ?
-  `).get(token, nowIso);
-  if (!row || !row.is_active) return null;
-  return row;
+    WHERE s.token = ?
+  `).get(token);
+
+  if (!row) return null;
+  if (row.session_revoked_reason) {
+    return {
+      revoked: true,
+      isSeb: Boolean(row.session_is_seb),
+      reason: row.session_revoked_reason,
+    };
+  }
+  if (row.session_expires_at <= nowIso || !row.is_active) return null;
+
+  return {
+    revoked: false,
+    user: row,
+    seb: row.session_is_seb
+      ? {
+          active: true,
+          examCode: row.session_seb_exam_code || null,
+          simulated: Boolean(row.session_seb_simulated),
+          quitToken: row.session_seb_quit_token || null,
+          version: row.session_seb_version || null,
+        }
+      : { active: false },
+  };
+}
+
+export function getSessionUser(token) {
+  const ctx = getSessionContext(token);
+  if (!ctx || ctx.revoked) return null;
+  return ctx.user;
 }
 
 export function deleteSession(token) {
@@ -707,11 +1104,128 @@ export function deleteSession(token) {
 }
 
 export function deleteUserSessions(userId) {
-  db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(Number(userId));
+  db.prepare(`UPDATE sessions SET revoked_reason = 'KICKED_BY_ADMIN' WHERE user_id = ? AND is_seb = 1 AND revoked_reason IS NULL`).run(Number(userId));
+  db.prepare(`DELETE FROM sessions WHERE user_id = ? AND is_seb = 0`).run(Number(userId));
+  db.prepare(`UPDATE seb_launch_tokens SET revoked = 1 WHERE user_id = ? AND consumed_at IS NULL`).run(Number(userId));
 }
 
 export function purgeExpiredSessions() {
-  db.prepare(`DELETE FROM sessions WHERE expires_at <= ?`).run(new Date().toISOString());
+  const nowIso = new Date().toISOString();
+  db.prepare(`DELETE FROM sessions WHERE expires_at <= ?`).run(nowIso);
+  db.prepare(`DELETE FROM seb_launch_tokens WHERE expires_at <= ?`).run(nowIso);
+}
+
+export function createSebLaunchToken(userId, examCode, { ttlMinutes = 10 } = {}) {
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + ttlMinutes * 60 * 1000).toISOString();
+  const configToken = crypto.randomBytes(24).toString('hex');
+  const handoffToken = crypto.randomBytes(24).toString('hex');
+  const quitToken = crypto.randomBytes(16).toString('hex');
+
+  // Revoke any older unconsumed launch links for this user
+  db.prepare(`
+    UPDATE seb_launch_tokens
+    SET revoked = 1
+    WHERE user_id = ? AND consumed_at IS NULL AND revoked = 0
+  `).run(Number(userId));
+
+  db.prepare(`
+    INSERT INTO seb_launch_tokens (config_token, handoff_token, quit_token, user_id, exam_code, created_at, expires_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(configToken, handoffToken, quitToken, Number(userId), String(examCode), now.toISOString(), expiresAt);
+
+  return {
+    configToken,
+    handoffToken,
+    quitToken,
+    examCode: String(examCode),
+    expiresAt,
+    ttlMinutes,
+  };
+}
+
+export function getSebLaunchByConfigToken(configToken) {
+  if (!configToken) return null;
+  const nowIso = new Date().toISOString();
+  const row = db.prepare(`
+    SELECT t.*, u.username, u.full_name, u.is_active
+    FROM seb_launch_tokens t
+    JOIN users u ON u.id = t.user_id
+    WHERE t.config_token = ?
+  `).get(String(configToken));
+  if (!row || !row.is_active) return null;
+  if (row.revoked || row.consumed_at || row.expires_at <= nowIso) {
+    return { expired: true, row };
+  }
+  return { expired: false, row };
+}
+
+export function consumeSebHandoffToken(
+  handoffToken,
+  { ipAddress = '', userAgent = '', simulated = false, sebVersion = null } = {}
+) {
+  if (!handoffToken) return { ok: false, code: 'SEB_TOKEN_INVALID', error: 'Liên kết mở SEB không hợp lệ.' };
+  const nowIso = new Date().toISOString();
+  const row = db.prepare(`
+    SELECT t.*, u.id AS u_id, u.is_active
+    FROM seb_launch_tokens t
+    JOIN users u ON u.id = t.user_id
+    WHERE t.handoff_token = ?
+  `).get(String(handoffToken));
+
+  if (!row || !row.is_active) {
+    return { ok: false, code: 'SEB_TOKEN_INVALID', error: 'Liên kết mở Safe Exam Browser không tồn tại hoặc tài khoản đã bị khóa.' };
+  }
+  if (row.revoked) {
+    return { ok: false, code: 'SEB_SESSION_INVALID', error: 'Liên kết SEB này đã bị vô hiệu hóa vì bạn vừa tạo phiên mới hoặc giảng viên đã đặt lại phiên.' };
+  }
+  if (row.consumed_at) {
+    return { ok: false, code: 'SEB_TOKEN_USED', error: 'Liên kết mở bài SEB này đã được sử dụng. Vui lòng quay lại trình duyệt thường để mở lại bài thi.' };
+  }
+  if (row.expires_at <= nowIso) {
+    return { ok: false, code: 'SEB_TOKEN_EXPIRED', error: 'Liên kết mở Safe Exam Browser đã hết hạn (quá 10 phút). Vui lòng quay lại trình duyệt thường và bấm Mở bằng SEB lại.' };
+  }
+
+  db.prepare(`UPDATE seb_launch_tokens SET consumed_at = ? WHERE id = ?`).run(nowIso, row.id);
+
+  const user = findUserById(row.user_id);
+  const session = createSession(row.user_id, {
+    ipAddress,
+    userAgent,
+    ttlHours: 6,
+    isSeb: true,
+    sebExamCode: row.exam_code,
+    sebSimulated: simulated,
+    sebQuitToken: row.quit_token,
+    sebVersion: sebVersion || (simulated ? '3.10.3 (Simulated)' : null),
+  });
+
+  return {
+    ok: true,
+    token: session.token,
+    expiresAt: session.expiresAt,
+    user,
+    seb: {
+      active: true,
+      examCode: row.exam_code,
+      simulated: Boolean(simulated),
+      quitToken: row.quit_token,
+      version: sebVersion || (simulated ? '3.10.3 (Simulated)' : null),
+    },
+  };
+}
+
+export function getLatestFinishedAttemptForExam(userId, examCode) {
+  const row = db.prepare(`
+    SELECT * FROM attempts
+    WHERE user_id = ? AND exam_code = ? AND status IN ('submitted', 'auto_submitted')
+    ORDER BY COALESCE(submitted_at, started_at) DESC
+    LIMIT 1
+  `).get(Number(userId), String(examCode));
+  if (!row) return null;
+  const attempt = formatAttemptRow(row);
+  const submissions = getSubmissionsForAttempt(attempt.id);
+  return { attempt, submissions };
 }
 
 // --- Attempts & Submissions ---

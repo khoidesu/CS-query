@@ -54,6 +54,7 @@ export default function ExamWorkspace({
   user,
   settings,
   allowedExamCodes = [],
+  sebSession = null,
   attempt,
   examCode,
   initialConfig,
@@ -61,11 +62,14 @@ export default function ExamWorkspace({
   onToggleTheme,
   lang = 'en',
   onToggleLang,
+  onExamCompleted,
   onExit,
   onSwitchExam,
   onRestartExam,
   onOpenDataFiles,
 }) {
+  const isInSeb = Boolean(sebSession?.active);
+  const isRealSeb = Boolean(sebSession?.active && !sebSession?.simulated);
   const t = TRANSLATIONS[lang] || TRANSLATIONS.en;
   const exam = useMemo(() => EXAMS.find((e) => e.code === examCode) || EXAMS[0], [examCode]);
   const attemptKey = attempt?.id ? `u${user?.id}_att${attempt.id}` : `u${user?.id}_${exam.code}`;
@@ -286,6 +290,7 @@ export default function ExamWorkspace({
       setLockReason(reason);
       setExamCompleted(true);
       setShowSubmitConfirm(false);
+      onExamCompleted?.();
 
       if (attempt?.id) {
         apiFetch(`/api/attempts/${attempt.id}/finish`, {
@@ -308,10 +313,10 @@ export default function ExamWorkspace({
     [drafts, exam.questions, attempt?.id]
   );
 
-  // Countdown timer
+  // Countdown timer (in SEB, starts immediately without waiting for browser Fullscreen API)
   useEffect(() => {
     if (examCompleted) return;
-    if (examMode === 'exam' && !hasEnteredFullscreenOnce) return;
+    if (examMode === 'exam' && !isInSeb && !hasEnteredFullscreenOnce) return;
     const timer = setInterval(() => {
       setRemainingSeconds((prev) => {
         if (prev <= 1) {
@@ -341,7 +346,8 @@ export default function ExamWorkspace({
 
   const recordViolation = useCallback(
     (reason) => {
-      if (examMode !== 'exam' || examCompleted || !hasEnteredFullscreenOnce) return;
+      if (examMode !== 'exam' || examCompleted) return;
+      if (!isInSeb && !hasEnteredFullscreenOnce) return;
       const now = Date.now();
       if (now - lastViolationTsRef.current < 1500) return;
       lastViolationTsRef.current = now;
@@ -381,17 +387,20 @@ export default function ExamWorkspace({
     const onFullscreenChange = () => {
       const fs = !!document.fullscreenElement;
       setIsFullscreen(fs);
-      if (!fs && examMode === 'exam' && hasEnteredFullscreenOnce && !examCompleted) {
+      // In verified SEB, SEB itself manages the screen so browser Fullscreen exit doesn't trigger a violation (Page 5 & 11)
+      if (!fs && examMode === 'exam' && !isInSeb && hasEnteredFullscreenOnce && !examCompleted) {
         recordViolation('Thoát toàn màn hình (ESC)');
       }
     };
     const onVisibilityChange = () => {
-      if (document.hidden) {
+      if (document.hidden && !isRealSeb) {
         recordViolation('Rời khỏi màn hình bài thi / Chuyển tab');
       }
     };
     const onWindowBlur = () => {
-      recordViolation('Chuyển sang cửa sổ / ứng dụng khác');
+      if (!isRealSeb) {
+        recordViolation('Chuyển sang cửa sổ / ứng dụng khác');
+      }
     };
     const onKeyDown = (e) => {
       if (
@@ -655,16 +664,30 @@ export default function ExamWorkspace({
   };
 
   const handleExitClick = () => {
-    if (document.fullscreenElement) {
+    if (!isInSeb && document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
     }
-    onExit();
+    onExit(examCompleted);
   };
 
-  const showFullscreenGate = examMode === 'exam' && !examCompleted && !isFullscreen;
+  // Per Page 5 & 6: when verified inside SEB, never prompt for browser Fullscreen API
+  const showFullscreenGate = examMode === 'exam' && !isInSeb && !examCompleted && !isFullscreen;
 
   return (
-    <div className="h-screen w-screen flex flex-col overflow-hidden bg-[hsl(var(--background))] text-[hsl(var(--foreground))]">
+    <div className={`h-screen w-screen flex flex-col overflow-hidden bg-[hsl(var(--background))] text-[hsl(var(--foreground))] relative ${sebSession?.active && sebSession?.simulated ? 'pb-9' : ''}`}>
+      {/* Subtle diagonal anti-screenshot watermark matching Hình 10/12/21 */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 z-10 overflow-hidden select-none opacity-[0.045] dark:opacity-[0.055]"
+      >
+        <div className="grid grid-cols-3 gap-16 -rotate-24 scale-125 p-10 text-xs font-mono whitespace-nowrap">
+          {Array.from({ length: 18 }).map((_, idx) => (
+            <div key={idx} className="text-center">
+              {user?.username} • {user?.fullName} • {exam.label}
+            </div>
+          ))}
+        </div>
+      </div>
       {/* Top Bar */}
       <header className="h-12 px-3 border-b bg-[hsl(var(--card))] flex items-center justify-between gap-2 shrink-0 relative z-20">
         {/* Left Navigation */}
@@ -1787,7 +1810,7 @@ export default function ExamWorkspace({
                 onClick={handleExitClick}
                 className="px-3.5 py-1.5 rounded-lg border hover:bg-[hsl(var(--muted))] font-medium"
               >
-                Về trang chọn đề
+                {isInSeb ? 'Về trang chi tiết (Thoát SEB)' : 'Về trang chọn đề'}
               </button>
             </div>
           </div>

@@ -70,6 +70,8 @@ export default function AdminDashboard({ onSettingsUpdated }) {
   const [shufflePool, setShufflePool] = useState(['25101', '25102']);
   const [shuffleOnlyUnassigned, setShuffleOnlyUnassigned] = useState(false);
   const [shuffling, setShuffling] = useState(false);
+  const [schedulerStatus, setSchedulerStatus] = useState(null);
+  const [runningAutoAssignNow, setRunningAutoAssignNow] = useState(false);
 
   const showToast = useCallback((text, type = 'success') => {
     setToast({ text, type });
@@ -81,6 +83,7 @@ export default function AdminDashboard({ onSettingsUpdated }) {
     if (res.ok) {
       setOverview(res);
       setSettingsForm(res.settings);
+      if (res.scheduler) setSchedulerStatus(res.scheduler);
       setDatabases(res.sqlStatus?.databases || []);
       onSettingsUpdated?.(res.settings);
     }
@@ -144,6 +147,7 @@ export default function AdminDashboard({ onSettingsUpdated }) {
       });
       if (res.ok) {
         setSettingsForm(res.settings);
+        if (res.scheduler) setSchedulerStatus(res.scheduler);
         onSettingsUpdated?.(res.settings);
         showToast('Đã lưu cấu hình phòng thi!');
         loadUsers();
@@ -152,6 +156,28 @@ export default function AdminDashboard({ onSettingsUpdated }) {
       }
     } finally {
       setSavingSettings(false);
+    }
+  };
+
+  const handleRunAutoAssignNow = async () => {
+    setRunningAutoAssignNow(true);
+    try {
+      const res = await apiJson('/api/admin/auto-assign/run-now', { method: 'POST' });
+      if (res.ok) {
+        if (res.status) setSchedulerStatus(res.status);
+        const distText = Object.entries(res.distribution || {})
+          .map(([k, v]) => `Đề ${k}: ${v}`)
+          .join(', ');
+        showToast(
+          `Đã giao đề random cho ${res.updatedUsersCount} tài khoản (+${res.grantedAttempts} lượt)${distText ? ` — ${distText}` : ''}`
+        );
+        loadUsers();
+        loadOverview();
+      } else {
+        showToast(res.error || 'Lỗi khi chạy giao đề tự động', 'error');
+      }
+    } finally {
+      setRunningAutoAssignNow(false);
     }
   };
 
@@ -778,6 +804,392 @@ export default function AdminDashboard({ onSettingsUpdated }) {
                         Không khóa Fullscreen và không đếm vi phạm — phù hợp ôn tập trước kỳ thi.
                       </div>
                     </button>
+                  </div>
+                </div>
+
+                {/* Safe Exam Browser (SEB) Configuration */}
+                <div className="space-y-3 md:col-span-2 pt-3 border-t">
+                  <div className="flex items-center justify-between flex-wrap gap-2">
+                    <div>
+                      <label className="font-semibold flex items-center gap-1.5">
+                        <Shield className="w-4 h-4 text-[#a88bfa]" />
+                        <span>Cấu hình Safe Exam Browser (SEB)</span>
+                      </label>
+                      <p className="text-[11px] text-[hsl(var(--muted-foreground))] mt-0.5">
+                        Thiết lập yêu cầu trình duyệt khóa thi SEB, phiên bản tối thiểu và mật khẩu thoát cho giám thị (theo quy trình thi thực hành chuẩn).
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid sm:grid-cols-3 gap-2.5">
+                    {[
+                      {
+                        value: 'off',
+                        title: 'Tắt SEB',
+                        desc: 'Thi trực tiếp trên trình duyệt thường (Chrome / Edge / Firefox).',
+                      },
+                      {
+                        value: 'recommended',
+                        title: 'Khuyến nghị dùng SEB',
+                        desc: 'Hiện khung mở SEB, nhưng vẫn cho phép vào bằng trình duyệt thường.',
+                      },
+                      {
+                        value: 'required',
+                        title: 'Bắt buộc dùng SEB',
+                        desc: 'Khóa nút thi thường; thí sinh chỉ được mở qua Safe Exam Browser.',
+                      },
+                    ].map((item) => {
+                      const active = (settingsForm.sebMode || 'off') === item.value;
+                      return (
+                        <button
+                          key={item.value}
+                          type="button"
+                          onClick={() => setSettingsForm((s) => ({ ...s, sebMode: item.value }))}
+                          className={`p-3 rounded-xl border text-left transition ${
+                            active
+                              ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.12)]'
+                              : 'bg-[hsl(var(--background)/0.4)] hover:bg-[hsl(var(--muted)/0.3)]'
+                          }`}
+                        >
+                          <div className="font-semibold text-xs flex items-center justify-between">
+                            <span>{item.title}</span>
+                            {active && (
+                              <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-[hsl(var(--primary)/0.2)] text-[hsl(var(--primary))]">
+                                Đang bật
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-[hsl(var(--muted-foreground))] mt-1">{item.desc}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {(settingsForm.sebMode || 'off') !== 'off' && (
+                    <div className="rounded-xl border bg-[hsl(var(--background)/0.45)] p-4 space-y-3.5">
+                      <div className="grid sm:grid-cols-2 gap-2.5">
+                        {[
+                          {
+                            value: 'simulated',
+                            title: 'Giả lập SEB trong trình duyệt (Thi thử / Demo)',
+                            desc: 'Hiện popup xác nhận mở SEB, tự động đăng nhập, khung taskbar SEB & mật khẩu thoát mà không cần cài phần mềm SEB (vẫn có link mở SEB thật).',
+                          },
+                          {
+                            value: 'real',
+                            title: 'Ứng dụng Safe Exam Browser thật (sebs://)',
+                            desc: 'Bắt buộc mở bằng ứng dụng SEB đã cài trên máy tính, kiểm tra User-Agent & phiên bản tối thiểu.',
+                          },
+                        ].map((modeOpt) => {
+                          const active = (settingsForm.sebExecutionMode || 'simulated') === modeOpt.value;
+                          return (
+                            <button
+                              key={modeOpt.value}
+                              type="button"
+                              onClick={() => setSettingsForm((s) => ({ ...s, sebExecutionMode: modeOpt.value }))}
+                              className={`p-3 rounded-xl border text-left transition ${
+                                active
+                                  ? 'border-amber-500/60 bg-amber-500/10'
+                                  : 'bg-[hsl(var(--card))] hover:bg-[hsl(var(--muted)/0.3)]'
+                              }`}
+                            >
+                              <div className="font-semibold text-xs flex items-center justify-between gap-2">
+                                <span>{modeOpt.title}</span>
+                                {active && (
+                                  <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-amber-500/20 text-amber-400 shrink-0">
+                                    Đang dùng
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-[hsl(var(--muted-foreground))] mt-1">{modeOpt.desc}</div>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="grid sm:grid-cols-3 gap-3">
+                        <div>
+                          <label className="text-[11px] font-medium block mb-1">SEB tối thiểu (Windows)</label>
+                          <input
+                            value={settingsForm.sebMinWinVersion || '3.10.3'}
+                            onChange={(e) => setSettingsForm((s) => ({ ...s, sebMinWinVersion: e.target.value }))}
+                            placeholder="3.10.3"
+                            className="w-full px-3 py-1.5 rounded-lg border bg-[hsl(var(--background))] font-mono text-xs outline-none focus:border-[hsl(var(--primary))]"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[11px] font-medium block mb-1">SEB tối thiểu (macOS)</label>
+                          <input
+                            value={settingsForm.sebMinMacVersion || '3.7.2'}
+                            onChange={(e) => setSettingsForm((s) => ({ ...s, sebMinMacVersion: e.target.value }))}
+                            placeholder="3.7.2"
+                            className="w-full px-3 py-1.5 rounded-lg border bg-[hsl(var(--background))] font-mono text-xs outline-none focus:border-[hsl(var(--primary))]"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[11px] font-medium block mb-1">Mật khẩu thoát SEB (Giám thị)</label>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              value={settingsForm.sebQuitPassword || ''}
+                              onChange={(e) => setSettingsForm((s) => ({ ...s, sebQuitPassword: e.target.value }))}
+                              placeholder="SEB@2026"
+                              className="w-full px-3 py-1.5 rounded-lg border bg-[hsl(var(--background))] font-mono text-xs outline-none focus:border-[hsl(var(--primary))]"
+                            />
+                            <button
+                              type="button"
+                              title="Tạo mật khẩu ngẫu nhiên"
+                              onClick={() => {
+                                const rnd = `SEB@${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+                                setSettingsForm((s) => ({ ...s, sebQuitPassword: rnd }));
+                              }}
+                              className="p-1.5 rounded-lg border hover:bg-[hsl(var(--muted))] shrink-0"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Scheduled Auto-Assign Random Exam (node-cron) */}
+                <div className="space-y-3 md:col-span-2 pt-3 border-t">
+                  <div className="flex items-center justify-between flex-wrap gap-3">
+                    <div>
+                      <label className="font-semibold flex items-center gap-1.5">
+                        <Clock className="w-4 h-4 text-sky-400" />
+                        <span>Tự động giao đề ngẫu nhiên định kỳ (node-cron)</span>
+                      </label>
+                      <p className="text-[11px] text-[hsl(var(--muted-foreground))] mt-0.5">
+                        Cứ sau mỗi chu kỳ giờ cố định (mặc định 2 tiếng), hệ thống tự động chọn đề random cho tất cả thí sinh đang hoạt động và cộng thêm lượt làm bài cho đợt đó.
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={runningAutoAssignNow}
+                        onClick={handleRunAutoAssignNow}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 text-sky-400 text-[11px] font-semibold transition disabled:opacity-50"
+                      >
+                        {runningAutoAssignNow ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Shuffle className="w-3.5 h-3.5" />
+                        )}
+                        <span>Giao ngay 1 đợt</span>
+                      </button>
+
+                      <label
+                        className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border cursor-pointer text-xs font-semibold transition ${
+                          settingsForm.autoAssignEnabled
+                            ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-400'
+                            : 'bg-[hsl(var(--background)/0.5)] text-[hsl(var(--muted-foreground))]'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={Boolean(settingsForm.autoAssignEnabled)}
+                          onChange={(e) =>
+                            setSettingsForm((s) => ({ ...s, autoAssignEnabled: e.target.checked }))
+                          }
+                          className="accent-emerald-500 w-4 h-4"
+                        />
+                        <span>{settingsForm.autoAssignEnabled ? 'Đang bật' : 'Đang tắt'}</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* Live Cron Status Bar */}
+                  {schedulerStatus && (
+                    <div className="rounded-xl border bg-[hsl(var(--background)/0.45)] px-3.5 py-2.5 flex items-center justify-between flex-wrap gap-2 text-[11px]">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span
+                          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full font-semibold ${
+                            schedulerStatus.enabled && schedulerStatus.running
+                              ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
+                              : 'bg-zinc-500/15 text-zinc-400 border border-zinc-500/25'
+                          }`}
+                        >
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full ${
+                              schedulerStatus.enabled && schedulerStatus.running ? 'bg-emerald-400 animate-pulse' : 'bg-zinc-400'
+                            }`}
+                          />
+                          {schedulerStatus.enabled && schedulerStatus.running ? 'Cron đang hoạt động' : 'Cron đang tạm tắt'}
+                        </span>
+                        <span className="font-mono text-[hsl(var(--muted-foreground))]">
+                          {schedulerStatus.cronExpression} ({schedulerStatus.timezone})
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-3 flex-wrap text-[hsl(var(--muted-foreground))]">
+                        {schedulerStatus.nextRunAt && (
+                          <span>
+                            Đợt kế tiếp:{' '}
+                            <strong className="text-[hsl(var(--foreground))]">
+                              {new Date(schedulerStatus.nextRunAt).toLocaleString('vi-VN')}
+                            </strong>
+                          </span>
+                        )}
+                        {schedulerStatus.lastRunAt && (
+                          <span>
+                            Gần nhất:{' '}
+                            <strong className="text-[hsl(var(--foreground))]">
+                              {new Date(schedulerStatus.lastRunAt).toLocaleString('vi-VN')}
+                            </strong>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="rounded-xl border bg-[hsl(var(--background)/0.45)] p-4 space-y-3.5">
+                    <div className="grid sm:grid-cols-3 gap-3">
+                      <div>
+                        <label className="text-[11px] font-medium block mb-1">Chu kỳ tự động giao đề</label>
+                        <select
+                          value={settingsForm.autoAssignIntervalHours || 2}
+                          onChange={(e) =>
+                            setSettingsForm((s) => ({ ...s, autoAssignIntervalHours: Number(e.target.value) }))
+                          }
+                          className="w-full px-3 py-1.5 rounded-lg border bg-[hsl(var(--background))] text-xs outline-none focus:border-[hsl(var(--primary))]"
+                        >
+                          {[1, 2, 3, 4, 6, 8, 12, 24].map((h) => (
+                            <option key={h} value={h}>
+                              Mỗi {h} tiếng {h === 2 ? '(mặc định)' : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="text-[11px] font-medium block mb-1">Cộng thêm lượt làm bài / đợt</label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={20}
+                          value={settingsForm.autoAssignGrantAttempts ?? 1}
+                          onChange={(e) =>
+                            setSettingsForm((s) => ({ ...s, autoAssignGrantAttempts: Number(e.target.value) }))
+                          }
+                          className="w-full px-3 py-1.5 rounded-lg border bg-[hsl(var(--background))] font-mono text-xs outline-none focus:border-[hsl(var(--primary))]"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="text-[11px] font-medium block mb-1">Kiểu random mã đề</label>
+                        <select
+                          value={settingsForm.autoAssignMode || 'per_student'}
+                          onChange={(e) =>
+                            setSettingsForm((s) => ({ ...s, autoAssignMode: e.target.value }))
+                          }
+                          className="w-full px-3 py-1.5 rounded-lg border bg-[hsl(var(--background))] text-xs outline-none focus:border-[hsl(var(--primary))]"
+                        >
+                          <option value="per_student">Mỗi thí sinh 1 đề random riêng</option>
+                          <option value="same_for_all">Cùng 1 đề random cho tất cả</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between flex-wrap gap-2">
+                        <span className="text-[11px] font-medium">
+                          Bộ đề nguồn dùng để random ({(settingsForm.autoAssignExamPool || []).length}/{EXAM_CODES.length})
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSettingsForm((s) => ({ ...s, autoAssignExamPool: [...EXAM_CODES] }))
+                            }
+                            className="px-2 py-0.5 rounded border hover:bg-[hsl(var(--muted))] text-[10.5px]"
+                          >
+                            Tất cả
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSettingsForm((s) => ({ ...s, autoAssignExamPool: ['25101', '25102'] }))
+                            }
+                            className="px-2 py-0.5 rounded border hover:bg-[hsl(var(--muted))] text-[10.5px]"
+                          >
+                            Chỉ 2025–2026
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5">
+                        {EXAMS.map((ex) => {
+                          const pool = settingsForm.autoAssignExamPool || EXAM_CODES;
+                          const checked = pool.includes(ex.code);
+                          return (
+                            <label
+                              key={ex.code}
+                              className={`px-2.5 py-1.5 rounded-lg border cursor-pointer inline-flex items-center gap-1.5 text-[11px] font-mono transition ${
+                                checked
+                                  ? 'border-sky-500/60 bg-sky-500/15 text-[hsl(var(--foreground))] font-semibold'
+                                  : 'bg-[hsl(var(--card))] text-[hsl(var(--muted-foreground))]'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  setSettingsForm((s) => {
+                                    const prev = s.autoAssignExamPool || [];
+                                    const next = e.target.checked
+                                      ? [...new Set([...prev, ex.code])]
+                                      : prev.filter((c) => c !== ex.code);
+                                    return { ...s, autoAssignExamPool: next };
+                                  });
+                                }}
+                                className="accent-sky-500 w-3.5 h-3.5"
+                              />
+                              <span>{ex.code}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {schedulerStatus?.logs?.length > 0 && (
+                      <div className="pt-2 border-t space-y-1.5">
+                        <div className="text-[11px] font-semibold text-[hsl(var(--muted-foreground))]">
+                          Lịch sử giao đề gần đây
+                        </div>
+                        <div className="max-h-32 overflow-y-auto space-y-1">
+                          {schedulerStatus.logs.slice(0, 5).map((log) => (
+                            <div
+                              key={log.id}
+                              className="px-2.5 py-1.5 rounded-lg bg-[hsl(var(--card))] border text-[11px] flex items-center justify-between gap-2 flex-wrap"
+                            >
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                    log.triggerSource === 'cron'
+                                      ? 'bg-emerald-500/15 text-emerald-400'
+                                      : 'bg-sky-500/15 text-sky-400'
+                                  }`}
+                                >
+                                  {log.triggerSource === 'cron' ? 'Tự động' : 'Thủ công'}
+                                </span>
+                                <span className="font-mono text-[hsl(var(--muted-foreground))]">
+                                  {new Date(log.executedAt).toLocaleString('vi-VN')}
+                                </span>
+                                <span>
+                                  <strong>{log.updatedUsersCount}</strong> TK • <strong>+{log.grantedAttempts}</strong> lượt
+                                </span>
+                              </div>
+                              <span className="font-mono text-[10.5px] text-[hsl(var(--muted-foreground))]">
+                                {Object.entries(log.distribution || {})
+                                  .map(([k, v]) => `${k}:${v}`)
+                                  .join(' · ') || '—'}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
 

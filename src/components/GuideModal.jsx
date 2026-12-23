@@ -33,6 +33,34 @@ const ERROR_LOOKUP = [
   },
 ];
 
+const SEB_TROUBLESHOOT = [
+  {
+    error: 'SEB không mở',
+    cause: 'Chưa cài SEB, chưa cho phép mở hoặc liên kết đã hết hạn (quá 10 phút).',
+    fix: 'Cài SEB nếu máy chưa có. Quay lại trang chi tiết bài thi, chọn Mở bằng Safe Exam Browser rồi chọn Open khi được hỏi.',
+  },
+  {
+    error: 'Cần cập nhật Safe Exam Browser',
+    cause: 'Phiên bản SEB quá cũ (Windows < 3.10.3 hoặc macOS < 3.7.2) hoặc hệ thống không đọc được phiên bản.',
+    fix: 'Báo giám thị nếu đang thi. Cài bản mới nhất rồi mở lại bài từ CS Query.',
+  },
+  {
+    error: 'Phiên SEB không còn hợp lệ',
+    cause: 'Bài đã mở ở phiên SEB khác hoặc giảng viên đã đặt lại phiên.',
+    fix: 'Báo giám thị trước khi thoát. Khi được hướng dẫn, mở lại bài bằng SEB từ trang chi tiết trên trình duyệt thường.',
+  },
+  {
+    error: 'SEB yêu cầu mật khẩu thoát',
+    cause: 'Bạn đang đóng ứng dụng trực tiếp hoặc chưa nộp toàn bài.',
+    fix: 'Nếu đã nộp thành công, chọn nút Thoát Safe Exam Browser trên trang chi tiết bài thi (không cần mật khẩu). Nếu chưa nộp, liên hệ giám thị.',
+  },
+  {
+    error: 'Tải bài bị chặn (URL blocked)',
+    cause: 'SEB chặn đường dẫn tải tệp.',
+    fix: 'Giữ nguyên trang và báo giám thị trạng thái nộp bài cùng định dạng tệp đã chọn (.sql hoặc .zip).',
+  },
+];
+
 export default function GuideModal({ open, onClose }) {
   if (!open) return null;
 
@@ -100,6 +128,30 @@ export default function GuideModal({ open, onClose }) {
                   {ERROR_LOOKUP.map((item) => (
                     <tr key={item.error}>
                       <td className="p-2.5 font-mono text-rose-600 dark:text-rose-400 align-top">{item.error}</td>
+                      <td className="p-2.5 align-top">{item.cause}</td>
+                      <td className="p-2.5 align-top text-[hsl(var(--muted-foreground))]">{item.fix}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div>
+            <h3 className="font-semibold mb-2.5">Sự cố khi dùng Safe Exam Browser (SEB)</h3>
+            <div className="border rounded-xl overflow-hidden">
+              <table className="w-full text-xs">
+                <thead className="bg-[hsl(var(--muted))] text-left">
+                  <tr>
+                    <th className="p-2.5 font-semibold">Thông báo Lỗi / Sự cố</th>
+                    <th className="p-2.5 font-semibold">Nguyên nhân thường gặp</th>
+                    <th className="p-2.5 font-semibold">Cách xử lý & Khắc phục</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y">
+                  {SEB_TROUBLESHOOT.map((item) => (
+                    <tr key={item.error}>
+                      <td className="p-2.5 font-semibold text-amber-500 dark:text-amber-400 align-top">{item.error}</td>
                       <td className="p-2.5 align-top">{item.cause}</td>
                       <td className="p-2.5 align-top text-[hsl(var(--muted-foreground))]">{item.fix}</td>
                     </tr>

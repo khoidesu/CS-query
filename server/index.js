@@ -7,12 +7,20 @@ import { fileURLToPath } from 'node:url';
 import JSZip from 'jszip';
 import { REFERENCE_SOLUTIONS } from './referenceSolutions.js';
 import { evaluateQuestion, formatCellValue, runTriggerBehavioralTest } from './grader.js';
+import { buildSebConfigXml, parseSebUserAgent, validateSebClient } from './seb.js';
+import {
+  getAutoAssignSchedulerStatus,
+  syncAutoAssignScheduler,
+  triggerAutoAssignNow,
+} from './scheduler.js';
 import {
   VALID_EXAM_CODES,
   QUESTION_POINTS,
   addViolation,
   buildScoresCsv,
+  consumeSebHandoffToken,
   createAttempt,
+  createSebLaunchToken,
   createSession,
   createUser,
   deleteAttemptById,
@@ -28,6 +36,9 @@ import {
   getAllowedExamsForUser,
   getAttemptById,
   getExamSettings,
+  getLatestFinishedAttemptForExam,
+  getSebLaunchByConfigToken,
+  getSessionContext,
   getSessionUser,
   getSqliteDbPath,
   getStudentDashboardData,
@@ -94,20 +105,47 @@ function extractToken(req) {
   return null;
 }
 
+function getPublicOrigin(req) {
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3001').split(',')[0].trim();
+  return { proto, host, origin: `${proto}://${host}` };
+}
+
+function formatSebClientInfo(seb) {
+  if (!seb || !seb.active) return { active: false };
+  return {
+    active: true,
+    examCode: seb.examCode || null,
+    simulated: Boolean(seb.simulated),
+    version: seb.version || null,
+    quitUrl: seb.quitToken ? `/api/seb/quit/${seb.quitToken}` : null,
+  };
+}
+
 function requireAuth(req, res, next) {
   const token = extractToken(req);
   if (!token) {
     return res.status(401).json({ ok: false, error: 'Chưa đăng nhập hoặc thiếu phiên xác thực.' });
   }
-  const user = getSessionUser(token);
-  if (!user) {
+  const ctx = getSessionContext(token);
+  if (!ctx) {
     return res.status(401).json({
       ok: false,
       error: 'Phiên đăng nhập đã hết hạn hoặc tài khoản đã đăng nhập trên thiết bị khác.',
     });
   }
+  if (ctx.revoked) {
+    return res.status(401).json({
+      ok: false,
+      code: ctx.isSeb ? 'SEB_SESSION_INVALID' : 'SESSION_REVOKED',
+      error: ctx.isSeb
+        ? 'Phiên SEB không còn hợp lệ. Bài đã mở ở phiên khác hoặc giảng viên đã đặt lại phiên.'
+        : 'Phiên đăng nhập đã bị thu hồi bởi quản trị viên.',
+    });
+  }
   req.authToken = token;
-  req.user = user;
+  req.user = ctx.user;
+  req.seb = ctx.seb || { active: false };
   next();
 }
 
@@ -243,7 +281,220 @@ app.get('/api/auth/me', requireAuth, (req, res) => {
     allowedExamCodes: getAllowedExamsForUser(req.user, settings),
     activeAttempt,
     dailyQuota: getUserDailyQuota(req.user.id),
+    seb: formatSebClientInfo(req.seb),
   });
+});
+
+// ============================================================
+// SAFE EXAM BROWSER (SEB) LAUNCH, CONFIG & SESSION ROUTES
+// ============================================================
+
+app.post('/api/seb/launch', requireAuth, (req, res) => {
+  try {
+    const { examCode } = req.body || {};
+    if (!EXAM_DB_MAP[examCode]) {
+      return res.status(400).json({ ok: false, error: `Mã đề không hợp lệ: ${examCode}` });
+    }
+    const settings = getExamSettings();
+    const isAdmin = req.user.role === 'admin';
+    const allowed = getAllowedExamsForUser(req.user, settings);
+    if (!isAdmin && !allowed.includes(examCode)) {
+      return res.status(403).json({
+        ok: false,
+        error: `Bạn không có quyền mở Đề ${examCode}.`,
+      });
+    }
+
+    const launch = createSebLaunchToken(req.user.id, examCode, { ttlMinutes: 10 });
+    const { proto, host, origin } = getPublicOrigin(req);
+    const sebScheme = proto === 'https' ? 'sebs' : 'seb';
+    const sebUrl = `${sebScheme}://${host}/api/seb/config/${launch.configToken}`;
+    const configDownloadUrl = `/api/seb/config/${launch.configToken}?download=1`;
+    const allowSimulated = settings.sebExecutionMode === 'simulated' || isAdmin;
+
+    res.json({
+      ok: true,
+      examCode: launch.examCode,
+      sebUrl,
+      configDownloadUrl,
+      host,
+      origin,
+      expiresAt: launch.expiresAt,
+      ttlMinutes: launch.ttlMinutes,
+      sebExecutionMode: settings.sebExecutionMode,
+      allowSimulated,
+      minWinVersion: settings.sebMinWinVersion,
+      minMacVersion: settings.sebMinMacVersion,
+      handoffToken: allowSimulated ? launch.handoffToken : undefined,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/api/seb/config/:configToken', (req, res) => {
+  try {
+    const found = getSebLaunchByConfigToken(req.params.configToken);
+    if (!found) {
+      return res.status(404).type('text/plain; charset=utf-8').send('Liên kết cấu hình Safe Exam Browser không tồn tại.');
+    }
+    if (found.expired) {
+      return res.status(410).type('text/plain; charset=utf-8').send('Liên kết cấu hình Safe Exam Browser đã hết hạn (quá 10 phút) hoặc đã được sử dụng.');
+    }
+
+    const { row } = found;
+    const settings = getExamSettings({ includeSecrets: true });
+    const { origin } = getPublicOrigin(req);
+    const startUrl = `${origin}/?seb_handoff=${encodeURIComponent(row.handoff_token)}&exam=${encodeURIComponent(row.exam_code)}`;
+    const quitUrl = `${origin}/api/seb/quit/${encodeURIComponent(row.quit_token)}`;
+
+    const xml = buildSebConfigXml({
+      startUrl,
+      quitUrl,
+      quitPassword: settings.sebQuitPassword,
+      allowDownloads: true,
+      examLabel: `CS Query - De ${row.exam_code}`,
+    });
+
+    res.setHeader('Content-Type', 'application/seb');
+    res.setHeader('Content-Disposition', `attachment; filename="CSQuery_De${row.exam_code}.seb"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(xml);
+  } catch (err) {
+    res.status(500).type('text/plain; charset=utf-8').send(err.message);
+  }
+});
+
+app.post('/api/seb/exchange', (req, res) => {
+  try {
+    const { handoffToken, simulated = false } = req.body || {};
+    if (!handoffToken) {
+      return res.status(400).json({ ok: false, code: 'SEB_TOKEN_INVALID', error: 'Thiếu mã xác thực phiên SEB.' });
+    }
+
+    const settings = getExamSettings();
+    const ua = req.headers['user-agent'] || '';
+    const parsedUa = parseSebUserAgent(ua);
+    let isSimulated = Boolean(simulated);
+    let sebVersion = null;
+
+    if (parsedUa.isSebUa) {
+      // Real Safe Exam Browser client -> enforce minimum version
+      const check = validateSebClient(ua, {
+        minWinVersion: settings.sebMinWinVersion,
+        minMacVersion: settings.sebMinMacVersion,
+      });
+      if (!check.ok) {
+        return res.status(403).json({
+          ok: false,
+          code: check.code,
+          error: check.error,
+          currentVersion: check.parsed?.version || null,
+          minVersion: check.minVersion || null,
+        });
+      }
+      isSimulated = false;
+      sebVersion = check.parsed.version;
+    } else if (isSimulated) {
+      if (settings.sebExecutionMode !== 'simulated') {
+        // Allow admin to still test simulated mode only if token belongs to admin — checked below
+        // For strict real mode, verify after lookup or reject non-admin
+      }
+      sebVersion = `${settings.sebMinWinVersion} (Giả lập)`;
+    } else {
+      return res.status(403).json({
+        ok: false,
+        code: 'SEB_CLIENT_REQUIRED',
+        error: 'Liên kết này chỉ được phép mở bằng ứng dụng Safe Exam Browser (SEB).',
+      });
+    }
+
+    const result = consumeSebHandoffToken(handoffToken, {
+      ipAddress: req.ip,
+      userAgent: ua,
+      simulated: isSimulated,
+      sebVersion,
+    });
+
+    if (!result.ok) {
+      return res.status(403).json(result);
+    }
+
+    if (isSimulated && settings.sebExecutionMode !== 'simulated' && result.user?.role !== 'admin') {
+      deleteSession(result.token);
+      return res.status(403).json({
+        ok: false,
+        code: 'SEB_CLIENT_REQUIRED',
+        error: 'Ca thi hiện yêu cầu mở bằng ứng dụng Safe Exam Browser thật đã cài trên máy.',
+      });
+    }
+
+    const allowedExamCodes = getAllowedExamsForUser(result.user, settings);
+    res.json({
+      ok: true,
+      token: result.token,
+      expiresAt: result.expiresAt,
+      user: sanitizeUser(result.user),
+      settings,
+      allowedExamCodes,
+      dailyQuota: getUserDailyQuota(result.user.id),
+      seb: formatSebClientInfo(result.seb),
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/api/seb/verify-quit-password', requireAuth, (req, res) => {
+  try {
+    const { password = '' } = req.body || {};
+    const settings = getExamSettings({ includeSecrets: true });
+    if (String(password).trim() !== String(settings.sebQuitPassword || '').trim()) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Mật khẩu thoát SEB không chính xác. Không nhập mật khẩu đăng nhập CS Query — vui lòng liên hệ giám thị.',
+      });
+    }
+    if (req.seb?.active) {
+      deleteSession(req.authToken);
+    }
+    res.json({ ok: true, message: 'Xác thực mật khẩu thoát SEB thành công.' });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/api/seb/exit', requireAuth, (req, res) => {
+  try {
+    const activeAttempt = getActiveAttemptForUser(req.user.id);
+    if (activeAttempt && req.user.role !== 'admin') {
+      return res.status(403).json({
+        ok: false,
+        code: 'SEB_QUIT_PASSWORD_REQUIRED',
+        error: 'Bạn đang trong lượt làm bài chưa nộp. Vui lòng nộp toàn bài hoặc nhập mật khẩu thoát SEB từ giám thị.',
+      });
+    }
+    const quitUrl = req.seb?.quitToken ? `/api/seb/quit/${req.seb.quitToken}` : null;
+    if (req.seb?.active) {
+      deleteSession(req.authToken);
+    }
+    res.json({ ok: true, quitUrl });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/api/seb/quit/:quitToken', (_req, res) => {
+  res.type('text/html; charset=utf-8').send(`<!doctype html>
+<html lang="vi">
+<head><meta charset="utf-8"><title>Đã thoát Safe Exam Browser</title></head>
+<body style="font-family:system-ui,sans-serif;background:#111119;color:#e5e7eb;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0">
+  <div style="text-align:center;max-width:420px;padding:32px;border-radius:16px;border:1px solid rgba(255,255,255,.1);background:#181825">
+    <h2 style="margin:0 0 8px">Đã kết thúc phiên Safe Exam Browser</h2>
+    <p style="font-size:14px;color:#9ca3af;margin:0">Nếu ứng dụng Safe Exam Browser không tự đóng, bạn có thể đóng cửa sổ này ngay bây giờ.</p>
+  </div>
+</body>
+</html>`);
 });
 
 app.post('/api/auth/change-password', requireAuth, (req, res) => {
@@ -280,8 +531,22 @@ app.get('/api/student/dashboard', requireAuth, (req, res) => {
       settings,
       allowedExamCodes: getAllowedExamsForUser(req.user, settings),
       dailyQuota,
+      seb: formatSebClientInfo(req.seb),
       ...data,
     });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/api/student/exams/:examCode/latest-attempt', requireAuth, (req, res) => {
+  try {
+    const { examCode } = req.params;
+    if (!EXAM_DB_MAP[examCode]) {
+      return res.status(400).json({ ok: false, error: `Mã đề không hợp lệ: ${examCode}` });
+    }
+    const latest = getLatestFinishedAttemptForExam(req.user.id, examCode);
+    res.json({ ok: true, latest });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
@@ -314,6 +579,14 @@ app.post('/api/exams/start', requireAuth, async (req, res) => {
       return res.status(403).json({
         ok: false,
         error: `Bạn không có quyền truy cập Đề ${examCode}. Quản trị viên chưa mở mã đề này cho tài khoản của bạn.`,
+      });
+    }
+
+    if (!isAdmin && settings.sebMode === 'required' && !req.seb?.active) {
+      return res.status(403).json({
+        ok: false,
+        code: 'SEB_REQUIRED',
+        error: 'Bài thi này bắt buộc làm trong Safe Exam Browser (SEB). Vui lòng bấm "Mở bằng Safe Exam Browser" trên trang chi tiết bài thi.',
       });
     }
 
@@ -573,9 +846,6 @@ app.post('/api/execute', requireAuth, async (req, res) => {
     if (!EXAM_DB_MAP[examCode]) {
       return res.status(400).json({ ok: false, error: { message: `Mã đề không hợp lệ: ${examCode}` } });
     }
-    if (!getAllowedExamsForUser(req.user).includes(examCode)) {
-      return res.status(403).json({ ok: false, error: { message: `Bạn không có quyền làm Đề ${examCode}.` } });
-    }
     if (!sqlInput.trim()) {
       return res.status(400).json({ ok: false, error: { message: 'Vui lòng nhập câu lệnh SQL trước khi thực thi.' } });
     }
@@ -590,6 +860,11 @@ app.post('/api/execute', requireAuth, async (req, res) => {
       if (activeAttempt.status !== 'in_progress') {
         return res.status(403).json({ ok: false, error: { message: 'Bài thi này đã được nộp và khóa lại.' } });
       }
+    }
+
+    const matchesActiveAttempt = Boolean(activeAttempt && activeAttempt.examCode === examCode);
+    if (!matchesActiveAttempt && !getAllowedExamsForUser(req.user).includes(examCode)) {
+      return res.status(403).json({ ok: false, error: { message: `Bạn không có quyền làm Đề ${examCode}.` } });
     }
 
     const targetDb = await ensureUserDatabaseExists(req.user);
@@ -921,7 +1196,8 @@ app.post('/api/export-zip', requireAuth, async (req, res) => {
 app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req, res) => {
   try {
     const stats = getAdminOverviewStats();
-    const settings = getExamSettings();
+    const settings = getExamSettings({ includeSecrets: true });
+    const scheduler = getAutoAssignSchedulerStatus();
     let sqlStatus = { ok: false, databases: [], userDbCount: 0, refDbCount: 0, error: null };
     try {
       const dbs = await listSqlServerDatabases();
@@ -940,6 +1216,7 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req, res) => {
       ok: true,
       stats,
       settings,
+      scheduler,
       sqlStatus,
       sqliteDbPath: getSqliteDbPath(),
       questionPoints: QUESTION_POINTS,
@@ -950,13 +1227,31 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req, res) => {
 });
 
 app.get('/api/admin/settings', requireAuth, requireAdmin, (_req, res) => {
-  res.json({ ok: true, settings: getExamSettings() });
+  res.json({
+    ok: true,
+    settings: getExamSettings({ includeSecrets: true }),
+    scheduler: getAutoAssignSchedulerStatus(),
+  });
 });
 
 app.put('/api/admin/settings', requireAuth, requireAdmin, (req, res) => {
   try {
     const settings = updateExamSettings(req.body || {});
-    res.json({ ok: true, settings });
+    const scheduler = syncAutoAssignScheduler();
+    res.json({ ok: true, settings, scheduler });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/api/admin/auto-assign/status', requireAuth, requireAdmin, (_req, res) => {
+  res.json({ ok: true, scheduler: getAutoAssignSchedulerStatus() });
+});
+
+app.post('/api/admin/auto-assign/run-now', requireAuth, requireAdmin, (_req, res) => {
+  try {
+    const result = triggerAutoAssignNow();
+    res.json({ ok: true, ...result });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
@@ -1235,4 +1530,5 @@ const PORT = Number(process.env.PORT || 3001);
 app.listen(PORT, () => {
   console.log(`CS Query Multi-User API listening on http://localhost:${PORT}`);
   console.log(`SQLite accounts & exams DB: ${getSqliteDbPath()}`);
+  syncAutoAssignScheduler();
 });
