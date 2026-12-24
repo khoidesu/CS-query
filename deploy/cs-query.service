@@ -1,0 +1,19 @@
+[Unit]
+Description=CS Query Multi-User SQL Exam Server
+After=network-online.target docker.service
+Wants=network-online.target docker.service
+
+[Service]
+Type=simple
+# Đổi thành user và thư mục thực tế trên máy Ubuntu của bạn
+User=ubuntu
+WorkingDirectory=/opt/cs-query
+Environment=NODE_ENV=production
+EnvironmentFile=-/opt/cs-query/.env
+ExecStart=/usr/bin/node /opt/cs-query/server/index.js
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

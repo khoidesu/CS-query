@@ -70,8 +70,6 @@ export default function AdminDashboard({ onSettingsUpdated }) {
   const [shufflePool, setShufflePool] = useState(['25101', '25102']);
   const [shuffleOnlyUnassigned, setShuffleOnlyUnassigned] = useState(false);
   const [shuffling, setShuffling] = useState(false);
-  const [schedulerStatus, setSchedulerStatus] = useState(null);
-  const [runningAutoAssignNow, setRunningAutoAssignNow] = useState(false);
 
   const showToast = useCallback((text, type = 'success') => {
     setToast({ text, type });
@@ -83,17 +81,16 @@ export default function AdminDashboard({ onSettingsUpdated }) {
     if (res.ok) {
       setOverview(res);
       setSettingsForm(res.settings);
-      if (res.scheduler) setSchedulerStatus(res.scheduler);
       setDatabases(res.sqlStatus?.databases || []);
       onSettingsUpdated?.(res.settings);
     }
   }, [onSettingsUpdated]);
 
-  const loadUsers = useCallback(async () => {
+  const loadUsers = useCallback(async ({ preserveDrafts = false } = {}) => {
     const res = await apiJson('/api/admin/users');
     if (res.ok) {
       setUsers(res.users || []);
-      setLimitDrafts({});
+      if (!preserveDrafts) setLimitDrafts({});
     }
   }, []);
 
@@ -123,7 +120,14 @@ export default function AdminDashboard({ onSettingsUpdated }) {
     if (tab === 'attempts') {
       loadAttempts();
     }
-  }, [tab, loadAttempts]);
+    if (tab === 'users') {
+      loadUsers({ preserveDrafts: true });
+      const timer = setInterval(() => {
+        loadUsers({ preserveDrafts: true });
+      }, 10000);
+      return () => clearInterval(timer);
+    }
+  }, [tab, loadAttempts, loadUsers]);
 
   // --- Handlers ---
 
@@ -147,7 +151,6 @@ export default function AdminDashboard({ onSettingsUpdated }) {
       });
       if (res.ok) {
         setSettingsForm(res.settings);
-        if (res.scheduler) setSchedulerStatus(res.scheduler);
         onSettingsUpdated?.(res.settings);
         showToast('Đã lưu cấu hình phòng thi!');
         loadUsers();
@@ -156,28 +159,6 @@ export default function AdminDashboard({ onSettingsUpdated }) {
       }
     } finally {
       setSavingSettings(false);
-    }
-  };
-
-  const handleRunAutoAssignNow = async () => {
-    setRunningAutoAssignNow(true);
-    try {
-      const res = await apiJson('/api/admin/auto-assign/run-now', { method: 'POST' });
-      if (res.ok) {
-        if (res.status) setSchedulerStatus(res.status);
-        const distText = Object.entries(res.distribution || {})
-          .map(([k, v]) => `Đề ${k}: ${v}`)
-          .join(', ');
-        showToast(
-          `Đã giao đề random cho ${res.updatedUsersCount} tài khoản (+${res.grantedAttempts} lượt)${distText ? ` — ${distText}` : ''}`
-        );
-        loadUsers();
-        loadOverview();
-      } else {
-        showToast(res.error || 'Lỗi khi chạy giao đề tự động', 'error');
-      }
-    } finally {
-      setRunningAutoAssignNow(false);
     }
   };
 
@@ -952,245 +933,116 @@ export default function AdminDashboard({ onSettingsUpdated }) {
                   )}
                 </div>
 
-                {/* Scheduled Auto-Assign Random Exam (node-cron) */}
+                {/* Rotate Random Exam On Each Student Login */}
                 <div className="space-y-3 md:col-span-2 pt-3 border-t">
                   <div className="flex items-center justify-between flex-wrap gap-3">
                     <div>
                       <label className="font-semibold flex items-center gap-1.5">
-                        <Clock className="w-4 h-4 text-sky-400" />
-                        <span>Tự động giao đề ngẫu nhiên định kỳ (node-cron)</span>
+                        <Shuffle className="w-4 h-4 text-sky-400" />
+                        <span>Tự động đổi mã đề mỗi lần thí sinh đăng nhập</span>
                       </label>
                       <p className="text-[11px] text-[hsl(var(--muted-foreground))] mt-0.5">
-                        Cứ sau mỗi chu kỳ giờ cố định (mặc định 2 tiếng), hệ thống tự động chọn đề random cho tất cả thí sinh đang hoạt động và cộng thêm lượt làm bài cho đợt đó.
+                        Mỗi khi thí sinh đăng nhập lại vào tài khoản, hệ thống tự động random một mã đề mới (ưu tiên khác đề trước đó) và cập nhật trực tiếp lên cả tài khoản thí sinh lẫn bảng quản lý của Admin.
                       </p>
                     </div>
 
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={runningAutoAssignNow}
-                        onClick={handleRunAutoAssignNow}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 text-sky-400 text-[11px] font-semibold transition disabled:opacity-50"
-                      >
-                        {runningAutoAssignNow ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <Shuffle className="w-3.5 h-3.5" />
-                        )}
-                        <span>Giao ngay 1 đợt</span>
-                      </button>
+                    <label
+                      className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border cursor-pointer text-xs font-semibold transition ${
+                        settingsForm.rotateExamOnLogin
+                          ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-400'
+                          : 'bg-[hsl(var(--background)/0.5)] text-[hsl(var(--muted-foreground))]'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={Boolean(settingsForm.rotateExamOnLogin)}
+                        onChange={(e) =>
+                          setSettingsForm((s) => ({ ...s, rotateExamOnLogin: e.target.checked }))
+                        }
+                        className="accent-emerald-500 w-4 h-4"
+                      />
+                      <span>{settingsForm.rotateExamOnLogin ? 'Đang bật' : 'Đang tắt'}</span>
+                    </label>
+                  </div>
 
-                      <label
-                        className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border cursor-pointer text-xs font-semibold transition ${
-                          settingsForm.autoAssignEnabled
-                            ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-400'
-                            : 'bg-[hsl(var(--background)/0.5)] text-[hsl(var(--muted-foreground))]'
-                        }`}
-                      >
+                  {settingsForm.rotateExamOnLogin && (
+                    <div className="rounded-xl border bg-[hsl(var(--background)/0.45)] p-4 space-y-3">
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between flex-wrap gap-2">
+                          <span className="text-[11px] font-medium">
+                            Bộ đề nguồn dùng để random khi đăng nhập ({(settingsForm.rotateExamPool || EXAM_CODES).length}/{EXAM_CODES.length})
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSettingsForm((s) => ({ ...s, rotateExamPool: [...EXAM_CODES] }))
+                              }
+                              className="px-2 py-0.5 rounded border hover:bg-[hsl(var(--muted))] text-[10.5px]"
+                            >
+                              Tất cả
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSettingsForm((s) => ({ ...s, rotateExamPool: ['25101', '25102'] }))
+                              }
+                              className="px-2 py-0.5 rounded border hover:bg-[hsl(var(--muted))] text-[10.5px]"
+                            >
+                              Chỉ 2025–2026
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap gap-1.5">
+                          {EXAMS.map((ex) => {
+                            const pool = settingsForm.rotateExamPool || EXAM_CODES;
+                            const checked = pool.includes(ex.code);
+                            return (
+                              <label
+                                key={ex.code}
+                                className={`px-2.5 py-1.5 rounded-lg border cursor-pointer inline-flex items-center gap-1.5 text-[11px] font-mono transition ${
+                                  checked
+                                    ? 'border-sky-500/60 bg-sky-500/15 text-[hsl(var(--foreground))] font-semibold'
+                                    : 'bg-[hsl(var(--card))] text-[hsl(var(--muted-foreground))]'
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) => {
+                                    setSettingsForm((s) => {
+                                      const prev = s.rotateExamPool || [];
+                                      const next = e.target.checked
+                                        ? [...new Set([...prev, ex.code])]
+                                        : prev.filter((c) => c !== ex.code);
+                                      return { ...s, rotateExamPool: next };
+                                    });
+                                  }}
+                                  className="accent-sky-500 w-3.5 h-3.5"
+                                />
+                                <span>{ex.code}</span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <label className="flex items-start gap-2.5 pt-1 text-[11.5px] cursor-pointer">
                         <input
                           type="checkbox"
-                          checked={Boolean(settingsForm.autoAssignEnabled)}
+                          checked={Boolean(settingsForm.rotateGrantIfExhausted)}
                           onChange={(e) =>
-                            setSettingsForm((s) => ({ ...s, autoAssignEnabled: e.target.checked }))
+                            setSettingsForm((s) => ({ ...s, rotateGrantIfExhausted: e.target.checked }))
                           }
-                          className="accent-emerald-500 w-4 h-4"
+                          className="mt-0.5 accent-sky-500 w-4 h-4"
                         />
-                        <span>{settingsForm.autoAssignEnabled ? 'Đang bật' : 'Đang tắt'}</span>
+                        <span className="text-[hsl(var(--muted-foreground))]">
+                          <strong className="text-[hsl(var(--foreground))]">Tự động cấp thêm +1 lượt</strong> nếu tài khoản đã hết lượt làm bài hôm nay khi đăng nhập nhận đề mới
+                        </span>
                       </label>
                     </div>
-                  </div>
-
-                  {/* Live Cron Status Bar */}
-                  {schedulerStatus && (
-                    <div className="rounded-xl border bg-[hsl(var(--background)/0.45)] px-3.5 py-2.5 flex items-center justify-between flex-wrap gap-2 text-[11px]">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span
-                          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full font-semibold ${
-                            schedulerStatus.enabled && schedulerStatus.running
-                              ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
-                              : 'bg-zinc-500/15 text-zinc-400 border border-zinc-500/25'
-                          }`}
-                        >
-                          <span
-                            className={`w-1.5 h-1.5 rounded-full ${
-                              schedulerStatus.enabled && schedulerStatus.running ? 'bg-emerald-400 animate-pulse' : 'bg-zinc-400'
-                            }`}
-                          />
-                          {schedulerStatus.enabled && schedulerStatus.running ? 'Cron đang hoạt động' : 'Cron đang tạm tắt'}
-                        </span>
-                        <span className="font-mono text-[hsl(var(--muted-foreground))]">
-                          {schedulerStatus.cronExpression} ({schedulerStatus.timezone})
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-3 flex-wrap text-[hsl(var(--muted-foreground))]">
-                        {schedulerStatus.nextRunAt && (
-                          <span>
-                            Đợt kế tiếp:{' '}
-                            <strong className="text-[hsl(var(--foreground))]">
-                              {new Date(schedulerStatus.nextRunAt).toLocaleString('vi-VN')}
-                            </strong>
-                          </span>
-                        )}
-                        {schedulerStatus.lastRunAt && (
-                          <span>
-                            Gần nhất:{' '}
-                            <strong className="text-[hsl(var(--foreground))]">
-                              {new Date(schedulerStatus.lastRunAt).toLocaleString('vi-VN')}
-                            </strong>
-                          </span>
-                        )}
-                      </div>
-                    </div>
                   )}
-
-                  <div className="rounded-xl border bg-[hsl(var(--background)/0.45)] p-4 space-y-3.5">
-                    <div className="grid sm:grid-cols-3 gap-3">
-                      <div>
-                        <label className="text-[11px] font-medium block mb-1">Chu kỳ tự động giao đề</label>
-                        <select
-                          value={settingsForm.autoAssignIntervalHours || 2}
-                          onChange={(e) =>
-                            setSettingsForm((s) => ({ ...s, autoAssignIntervalHours: Number(e.target.value) }))
-                          }
-                          className="w-full px-3 py-1.5 rounded-lg border bg-[hsl(var(--background))] text-xs outline-none focus:border-[hsl(var(--primary))]"
-                        >
-                          {[1, 2, 3, 4, 6, 8, 12, 24].map((h) => (
-                            <option key={h} value={h}>
-                              Mỗi {h} tiếng {h === 2 ? '(mặc định)' : ''}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div>
-                        <label className="text-[11px] font-medium block mb-1">Cộng thêm lượt làm bài / đợt</label>
-                        <input
-                          type="number"
-                          min={0}
-                          max={20}
-                          value={settingsForm.autoAssignGrantAttempts ?? 1}
-                          onChange={(e) =>
-                            setSettingsForm((s) => ({ ...s, autoAssignGrantAttempts: Number(e.target.value) }))
-                          }
-                          className="w-full px-3 py-1.5 rounded-lg border bg-[hsl(var(--background))] font-mono text-xs outline-none focus:border-[hsl(var(--primary))]"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="text-[11px] font-medium block mb-1">Kiểu random mã đề</label>
-                        <select
-                          value={settingsForm.autoAssignMode || 'per_student'}
-                          onChange={(e) =>
-                            setSettingsForm((s) => ({ ...s, autoAssignMode: e.target.value }))
-                          }
-                          className="w-full px-3 py-1.5 rounded-lg border bg-[hsl(var(--background))] text-xs outline-none focus:border-[hsl(var(--primary))]"
-                        >
-                          <option value="per_student">Mỗi thí sinh 1 đề random riêng</option>
-                          <option value="same_for_all">Cùng 1 đề random cho tất cả</option>
-                        </select>
-                      </div>
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between flex-wrap gap-2">
-                        <span className="text-[11px] font-medium">
-                          Bộ đề nguồn dùng để random ({(settingsForm.autoAssignExamPool || []).length}/{EXAM_CODES.length})
-                        </span>
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setSettingsForm((s) => ({ ...s, autoAssignExamPool: [...EXAM_CODES] }))
-                            }
-                            className="px-2 py-0.5 rounded border hover:bg-[hsl(var(--muted))] text-[10.5px]"
-                          >
-                            Tất cả
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setSettingsForm((s) => ({ ...s, autoAssignExamPool: ['25101', '25102'] }))
-                            }
-                            className="px-2 py-0.5 rounded border hover:bg-[hsl(var(--muted))] text-[10.5px]"
-                          >
-                            Chỉ 2025–2026
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="flex flex-wrap gap-1.5">
-                        {EXAMS.map((ex) => {
-                          const pool = settingsForm.autoAssignExamPool || EXAM_CODES;
-                          const checked = pool.includes(ex.code);
-                          return (
-                            <label
-                              key={ex.code}
-                              className={`px-2.5 py-1.5 rounded-lg border cursor-pointer inline-flex items-center gap-1.5 text-[11px] font-mono transition ${
-                                checked
-                                  ? 'border-sky-500/60 bg-sky-500/15 text-[hsl(var(--foreground))] font-semibold'
-                                  : 'bg-[hsl(var(--card))] text-[hsl(var(--muted-foreground))]'
-                              }`}
-                            >
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={(e) => {
-                                  setSettingsForm((s) => {
-                                    const prev = s.autoAssignExamPool || [];
-                                    const next = e.target.checked
-                                      ? [...new Set([...prev, ex.code])]
-                                      : prev.filter((c) => c !== ex.code);
-                                    return { ...s, autoAssignExamPool: next };
-                                  });
-                                }}
-                                className="accent-sky-500 w-3.5 h-3.5"
-                              />
-                              <span>{ex.code}</span>
-                            </label>
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    {schedulerStatus?.logs?.length > 0 && (
-                      <div className="pt-2 border-t space-y-1.5">
-                        <div className="text-[11px] font-semibold text-[hsl(var(--muted-foreground))]">
-                          Lịch sử giao đề gần đây
-                        </div>
-                        <div className="max-h-32 overflow-y-auto space-y-1">
-                          {schedulerStatus.logs.slice(0, 5).map((log) => (
-                            <div
-                              key={log.id}
-                              className="px-2.5 py-1.5 rounded-lg bg-[hsl(var(--card))] border text-[11px] flex items-center justify-between gap-2 flex-wrap"
-                            >
-                              <div className="flex items-center gap-2 flex-wrap">
-                                <span
-                                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                                    log.triggerSource === 'cron'
-                                      ? 'bg-emerald-500/15 text-emerald-400'
-                                      : 'bg-sky-500/15 text-sky-400'
-                                  }`}
-                                >
-                                  {log.triggerSource === 'cron' ? 'Tự động' : 'Thủ công'}
-                                </span>
-                                <span className="font-mono text-[hsl(var(--muted-foreground))]">
-                                  {new Date(log.executedAt).toLocaleString('vi-VN')}
-                                </span>
-                                <span>
-                                  <strong>{log.updatedUsersCount}</strong> TK • <strong>+{log.grantedAttempts}</strong> lượt
-                                </span>
-                              </div>
-                              <span className="font-mono text-[10.5px] text-[hsl(var(--muted-foreground))]">
-                                {Object.entries(log.distribution || {})
-                                  .map(([k, v]) => `${k}:${v}`)
-                                  .join(' · ') || '—'}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </div>
                 </div>
 
                 {/* Allowed Exam Codes Picker */}

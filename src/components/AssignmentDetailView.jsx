@@ -196,8 +196,8 @@ export default function AssignmentDetailView({
 
   const statusTone =
     roomClosed || quotaExhausted
-      ? 'text-zinc-400'
-      : 'text-emerald-400';
+      ? 'text-zinc-600 dark:text-zinc-400 bg-zinc-500/10 border-zinc-500/20'
+      : 'text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 border-emerald-500/25';
 
   const modeLabel = isInSeb
     ? isVi
@@ -258,13 +258,13 @@ export default function AssignmentDetailView({
           <div className="space-y-3.5 min-w-0 flex-1">
             {/* Status badges */}
             <div className="flex items-center gap-2.5 flex-wrap">
-              <div className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-500/10 border border-emerald-500/20 ${statusTone}`}>
+              <div className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border ${statusTone}`}>
                 <Clock className="w-3.5 h-3.5 shrink-0" />
                 <span>{statusText}</span>
               </div>
 
               {isInSeb && (
-                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-[#6d5ce7]/15 text-[#a88bfa] border border-[#a88bfa]/30">
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-[#6d5ce7]/12 text-[#5b46e0] dark:text-[#a88bfa] border border-[#6d5ce7]/30 dark:border-[#a88bfa]/30">
                   <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
                   <span>
                     SEB đã xác thực {sebSession.version ? `(v${sebSession.version})` : ''}
@@ -321,17 +321,17 @@ export default function AssignmentDetailView({
           <div className="shrink-0 md:pt-1 flex flex-col gap-2.5 w-full md:w-[224px]">
             {/* Primary Start Button: shown when NOT blocked by SEB required, or when already inside SEB & can start */}
             {(!sebRequiredHere || isAdmin) && (!showPostSubmitActions || (!isStartDisabled && justSubmittedExamCode !== exam.code)) && (
-              <button
-                onClick={handleBegin}
-                disabled={isStartDisabled}
-                className={`w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl text-sm font-semibold transition ${
-                  sebRequiredHere && isAdmin
-                    ? 'border border-dashed border-white/15 bg-white/5 hover:bg-white/10 text-[hsl(var(--foreground))] text-xs py-2.5'
-                    : isStartDisabled
-                    ? 'bg-[#6e5ca8]/55 text-zinc-900/70 dark:text-[#120d1f]/75 cursor-not-allowed'
-                    : 'bg-[#a88bfa] hover:bg-[#b59cfc] active:scale-[0.99] text-[#120d1f] shadow-[0_6px_24px_rgba(168,139,250,0.24)]'
-                }`}
-              >
+                <button
+                  onClick={handleBegin}
+                  disabled={isStartDisabled}
+                  className={`w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl text-sm font-semibold transition ${
+                    sebRequiredHere && isAdmin
+                      ? 'border border-dashed border-black/15 dark:border-white/15 bg-black/[0.03] dark:bg-white/5 hover:bg-black/[0.06] dark:hover:bg-white/10 text-[hsl(var(--foreground))] text-xs py-2.5'
+                      : isStartDisabled
+                      ? 'bg-[#6e5ca8]/55 text-white/80 dark:text-[#120d1f]/75 cursor-not-allowed'
+                      : 'bg-[#6d5ce7] hover:bg-[#5f4ed8] dark:bg-[#a88bfa] dark:hover:bg-[#b59cfc] active:scale-[0.99] text-white dark:text-[#120d1f] shadow-[0_6px_24px_rgba(109,92,231,0.24)]'
+                  }`}
+                >
                 {starting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
                 <span>{sebRequiredHere && isAdmin ? 'Admin: Vào không cần SEB' : ctaLabel}</span>
               </button>
@@ -375,7 +375,7 @@ export default function AssignmentDetailView({
 
         {/* HÌNH 7 (Trang 5): Safe Exam Browser Callout Box when SEB is required/recommended and not yet inside SEB */}
         {(sebRequiredHere || sebRecommendedHere) && (
-          <div className="rounded-xl border border-amber-500/40 bg-amber-50/90 dark:bg-amber-500/[0.08] p-4 sm:p-5 space-y-3.5">
+          <div className="rounded-xl border border-amber-300 dark:border-amber-500/40 bg-amber-50/95 dark:bg-amber-500/[0.08] p-4 sm:p-5 space-y-3.5">
             <div className="flex items-start gap-2.5">
               <ShieldCheck className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
               <div className="space-y-1 text-xs">

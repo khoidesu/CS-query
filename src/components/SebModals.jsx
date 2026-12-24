@@ -161,7 +161,7 @@ export function SebDownloadModal({ open, minWinVersion = '3.10.3', minMacVersion
           </button>
         </div>
         <div className="p-5 space-y-4 text-xs">
-          <div className="p-3.5 rounded-xl border border-amber-500/35 bg-amber-500/10 text-amber-300 space-y-1">
+          <div className="p-3.5 rounded-xl border border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300 space-y-1">
             <div className="font-semibold">Phiên bản SEB tối thiểu</div>
             <p className="text-[11.5px] leading-relaxed text-[hsl(var(--foreground)/0.85)]">
               Theo cấu hình hiện tại của CS Query, phiên bản SEB tối thiểu là{' '}
@@ -242,7 +242,7 @@ export function SebQuitConfirmModal({ open, exiting, hasDownloadedReminder = tru
         </div>
 
         {hasDownloadedReminder && (
-          <div className="p-3 rounded-xl border border-amber-500/30 bg-amber-500/10 text-[11.5px] text-amber-300 leading-relaxed">
+          <div className="p-3 rounded-xl border border-amber-500/30 bg-amber-500/10 text-[11.5px] text-amber-800 dark:text-amber-300 leading-relaxed">
             Lưu ý: Nếu cần lưu bản bài làm (<code>.sql</code> / <code>.zip</code>), hãy tải ngay trong SEB trước khi thoát vì trình duyệt thường có thể không có dữ liệu đã lưu trong SEB.
           </div>
         )}

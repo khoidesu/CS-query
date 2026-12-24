@@ -102,28 +102,11 @@ db.exec(`
     seb_min_win_version TEXT NOT NULL DEFAULT '3.10.3',
     seb_min_mac_version TEXT NOT NULL DEFAULT '3.7.2',
     seb_quit_password TEXT NOT NULL DEFAULT 'SEB@2026',
-    auto_assign_enabled INTEGER NOT NULL DEFAULT 0,
-    auto_assign_interval_hours INTEGER NOT NULL DEFAULT 2,
-    auto_assign_exam_pool TEXT NOT NULL DEFAULT '["101","102","201","202","301","302","25101","25102"]',
-    auto_assign_mode TEXT NOT NULL DEFAULT 'per_student',
-    auto_assign_grant_attempts INTEGER NOT NULL DEFAULT 1,
-    auto_assign_last_run_at TEXT,
+    rotate_exam_on_login INTEGER NOT NULL DEFAULT 1,
+    rotate_exam_pool TEXT NOT NULL DEFAULT '["101","102","201","202","301","302","25101","25102"]',
+    rotate_grant_if_exhausted INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
   );
-
-  CREATE TABLE IF NOT EXISTS auto_assign_logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    trigger_source TEXT NOT NULL,
-    interval_hours INTEGER NOT NULL,
-    mode TEXT NOT NULL,
-    exam_pool_json TEXT NOT NULL,
-    updated_users_count INTEGER NOT NULL DEFAULT 0,
-    granted_attempts INTEGER NOT NULL DEFAULT 0,
-    distribution_json TEXT NOT NULL DEFAULT '{}',
-    executed_at TEXT NOT NULL
-  );
-
-  CREATE INDEX IF NOT EXISTS idx_auto_assign_logs_time ON auto_assign_logs(executed_at DESC);
 
   CREATE TABLE IF NOT EXISTS user_daily_bonuses (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -216,24 +199,17 @@ function runMigrations() {
   if (!settingsCols.has('seb_quit_password')) {
     db.exec(`ALTER TABLE exam_settings ADD COLUMN seb_quit_password TEXT NOT NULL DEFAULT 'SEB@2026';`);
   }
-  if (!settingsCols.has('auto_assign_enabled')) {
-    db.exec(`ALTER TABLE exam_settings ADD COLUMN auto_assign_enabled INTEGER NOT NULL DEFAULT 0;`);
+  if (!settingsCols.has('rotate_exam_on_login')) {
+    db.exec(`ALTER TABLE exam_settings ADD COLUMN rotate_exam_on_login INTEGER NOT NULL DEFAULT 1;`);
   }
-  if (!settingsCols.has('auto_assign_interval_hours')) {
-    db.exec(`ALTER TABLE exam_settings ADD COLUMN auto_assign_interval_hours INTEGER NOT NULL DEFAULT 2;`);
+  if (!settingsCols.has('rotate_exam_pool')) {
+    db.exec(`ALTER TABLE exam_settings ADD COLUMN rotate_exam_pool TEXT NOT NULL DEFAULT '["101","102","201","202","301","302","25101","25102"]';`);
   }
-  if (!settingsCols.has('auto_assign_exam_pool')) {
-    db.exec(`ALTER TABLE exam_settings ADD COLUMN auto_assign_exam_pool TEXT NOT NULL DEFAULT '["101","102","201","202","301","302","25101","25102"]';`);
+  if (!settingsCols.has('rotate_grant_if_exhausted')) {
+    db.exec(`ALTER TABLE exam_settings ADD COLUMN rotate_grant_if_exhausted INTEGER NOT NULL DEFAULT 0;`);
   }
-  if (!settingsCols.has('auto_assign_mode')) {
-    db.exec(`ALTER TABLE exam_settings ADD COLUMN auto_assign_mode TEXT NOT NULL DEFAULT 'per_student';`);
-  }
-  if (!settingsCols.has('auto_assign_grant_attempts')) {
-    db.exec(`ALTER TABLE exam_settings ADD COLUMN auto_assign_grant_attempts INTEGER NOT NULL DEFAULT 1;`);
-  }
-  if (!settingsCols.has('auto_assign_last_run_at')) {
-    db.exec(`ALTER TABLE exam_settings ADD COLUMN auto_assign_last_run_at TEXT;`);
-  }
+  // Clean up deprecated 2-hour auto-assign log table if present
+  db.exec(`DROP TABLE IF EXISTS auto_assign_logs;`);
 
   const sessionCols = new Set(db.prepare(`PRAGMA table_info(sessions)`).all().map((c) => c.name));
   if (!sessionCols.has('is_seb')) {
@@ -404,12 +380,9 @@ export function getExamSettings({ includeSecrets = false } = {}) {
     sebMinWinVersion: row.seb_min_win_version || '3.10.3',
     sebMinMacVersion: row.seb_min_mac_version || '3.7.2',
     hasSebQuitPassword: Boolean(row.seb_quit_password),
-    autoAssignEnabled: Boolean(row.auto_assign_enabled),
-    autoAssignIntervalHours: Number(row.auto_assign_interval_hours || 2),
-    autoAssignExamPool: parseAllowedExamCodes(row.auto_assign_exam_pool),
-    autoAssignMode: row.auto_assign_mode === 'same_for_all' ? 'same_for_all' : 'per_student',
-    autoAssignGrantAttempts: Number(row.auto_assign_grant_attempts ?? 1),
-    autoAssignLastRunAt: row.auto_assign_last_run_at || null,
+    rotateExamOnLogin: Boolean(row.rotate_exam_on_login),
+    rotateExamPool: parseAllowedExamCodes(row.rotate_exam_pool),
+    rotateGrantIfExhausted: Boolean(row.rotate_grant_if_exhausted),
     updatedAt: row.updated_at,
   };
   if (includeSecrets) {
@@ -472,25 +445,9 @@ export function updateExamSettings(patch = {}) {
       ? patch.sebQuitPassword.trim().slice(0, 64)
       : cur.sebQuitPassword || 'SEB@2026';
 
-  const ALLOWED_INTERVALS = [1, 2, 3, 4, 6, 8, 12, 24];
-  const rawInterval = Number(patch.autoAssignIntervalHours);
-  const nextAutoInterval = ALLOWED_INTERVALS.includes(rawInterval)
-    ? rawInterval
-    : cur.autoAssignIntervalHours || 2;
-
-  const nextAutoPool = Array.isArray(patch.autoAssignExamPool)
-    ? VALID_EXAM_CODES.filter((c) => patch.autoAssignExamPool.includes(c))
-    : cur.autoAssignExamPool;
-
-  const nextAutoMode =
-    patch.autoAssignMode === 'same_for_all' || patch.autoAssignMode === 'per_student'
-      ? patch.autoAssignMode
-      : cur.autoAssignMode;
-
-  const nextAutoGrant =
-    patch.autoAssignGrantAttempts !== undefined && Number.isFinite(Number(patch.autoAssignGrantAttempts))
-      ? Math.max(0, Math.min(20, Math.round(Number(patch.autoAssignGrantAttempts))))
-      : cur.autoAssignGrantAttempts;
+  const nextRotatePool = Array.isArray(patch.rotateExamPool)
+    ? VALID_EXAM_CODES.filter((c) => patch.rotateExamPool.includes(c))
+    : cur.rotateExamPool;
 
   const next = {
     contestTitle: typeof patch.contestTitle === 'string' && patch.contestTitle.trim() ? patch.contestTitle.trim() : cur.contestTitle,
@@ -516,12 +473,13 @@ export function updateExamSettings(patch = {}) {
     sebMinWinVersion: nextSebMinWin,
     sebMinMacVersion: nextSebMinMac,
     sebQuitPassword: nextSebQuitPassword,
-    autoAssignEnabled:
-      typeof patch.autoAssignEnabled === 'boolean' ? patch.autoAssignEnabled : cur.autoAssignEnabled,
-    autoAssignIntervalHours: nextAutoInterval,
-    autoAssignExamPool: nextAutoPool.length > 0 ? nextAutoPool : [...VALID_EXAM_CODES],
-    autoAssignMode: nextAutoMode,
-    autoAssignGrantAttempts: nextAutoGrant,
+    rotateExamOnLogin:
+      typeof patch.rotateExamOnLogin === 'boolean' ? patch.rotateExamOnLogin : cur.rotateExamOnLogin,
+    rotateExamPool: nextRotatePool.length > 0 ? nextRotatePool : [...VALID_EXAM_CODES],
+    rotateGrantIfExhausted:
+      typeof patch.rotateGrantIfExhausted === 'boolean'
+        ? patch.rotateGrantIfExhausted
+        : cur.rotateGrantIfExhausted,
     updatedAt: new Date().toISOString(),
   };
 
@@ -543,11 +501,9 @@ export function updateExamSettings(patch = {}) {
         seb_min_win_version = ?,
         seb_min_mac_version = ?,
         seb_quit_password = ?,
-        auto_assign_enabled = ?,
-        auto_assign_interval_hours = ?,
-        auto_assign_exam_pool = ?,
-        auto_assign_mode = ?,
-        auto_assign_grant_attempts = ?,
+        rotate_exam_on_login = ?,
+        rotate_exam_pool = ?,
+        rotate_grant_if_exhausted = ?,
         updated_at = ?
     WHERE id = 1
   `).run(
@@ -567,11 +523,9 @@ export function updateExamSettings(patch = {}) {
     next.sebMinWinVersion,
     next.sebMinMacVersion,
     next.sebQuitPassword,
-    next.autoAssignEnabled ? 1 : 0,
-    next.autoAssignIntervalHours,
-    JSON.stringify(next.autoAssignExamPool),
-    next.autoAssignMode,
-    next.autoAssignGrantAttempts,
+    next.rotateExamOnLogin ? 1 : 0,
+    JSON.stringify(next.rotateExamPool),
+    next.rotateGrantIfExhausted ? 1 : 0,
     next.updatedAt
   );
   return getExamSettings({ includeSecrets: true });
@@ -860,136 +814,48 @@ export function shuffleExamAssignments({ examCodes = [], onlyUnassigned = false 
   return { updatedCount: shuffled.length, distribution };
 }
 
-// --- Scheduled Auto-Assign Random Exam + Grant Attempts ---
+// --- Rotate Random Exam Code On Each Student Login ---
 
-export function runAutoAssignRound({
-  triggerSource = 'cron',
-  examPool = null,
-  mode = null,
-  grantAttempts = null,
-} = {}) {
-  const settings = getExamSettings();
-  const rawPool = Array.isArray(examPool) && examPool.length > 0 ? examPool : settings.autoAssignExamPool;
-  const pool = [...new Set((rawPool || []).map(String))].filter((c) => VALID_EXAM_CODES.includes(c));
+export function rotateExamForUserOnLogin(userId, settings = getExamSettings()) {
+  const user = findUserById(userId);
+  if (!user || user.role !== 'student' || !user.is_active) {
+    return { rotated: false, user };
+  }
+  if (!settings?.rotateExamOnLogin) {
+    return { rotated: false, user };
+  }
+
+  const rawPool = Array.isArray(settings.rotateExamPool) && settings.rotateExamPool.length > 0
+    ? settings.rotateExamPool
+    : VALID_EXAM_CODES;
+  const pool = [...new Set(rawPool.map(String))].filter((c) => VALID_EXAM_CODES.includes(c));
   const finalPool = pool.length > 0 ? pool : [...VALID_EXAM_CODES];
-  const effectiveMode =
-    mode === 'same_for_all' || mode === 'per_student' ? mode : settings.autoAssignMode || 'per_student';
-  const effectiveGrant =
-    grantAttempts !== null && grantAttempts !== undefined && Number.isFinite(Number(grantAttempts))
-      ? Math.max(0, Math.min(20, Math.round(Number(grantAttempts))))
-      : Math.max(0, Math.min(20, Number(settings.autoAssignGrantAttempts ?? 1)));
 
-  const students = db
-    .prepare(`SELECT id, username, assigned_exam_code FROM users WHERE role = 'student' AND is_active = 1 ORDER BY id ASC`)
-    .all();
+  const previousExamCode = user.assigned_exam_code || null;
+  const candidates =
+    finalPool.length > 1 && previousExamCode
+      ? finalPool.filter((c) => c !== previousExamCode)
+      : finalPool;
+  const newExamCode = candidates[crypto.randomInt(candidates.length)];
 
-  const updUser = db.prepare(`UPDATE users SET assigned_exam_code = ? WHERE id = ?`);
-  const distribution = {};
-  const dateKey = getDateKey();
-  const nowIso = new Date().toISOString();
+  db.prepare(`UPDATE users SET assigned_exam_code = ? WHERE id = ?`).run(newExamCode, user.id);
 
-  // If same_for_all, choose 1 random exam (avoiding immediately repeating the last same_for_all exam when pool > 1)
-  let sharedExamCode = null;
-  if (effectiveMode === 'same_for_all') {
-    const lastLog = db
-      .prepare(`SELECT distribution_json FROM auto_assign_logs WHERE mode = 'same_for_all' ORDER BY id DESC LIMIT 1`)
-      .get();
-    let prevShared = null;
-    if (lastLog?.distribution_json) {
-      try {
-        const keys = Object.keys(JSON.parse(lastLog.distribution_json));
-        if (keys.length === 1) prevShared = keys[0];
-      } catch {
-        // ignore
-      }
-    }
-    const candidates = finalPool.length > 1 && prevShared ? finalPool.filter((c) => c !== prevShared) : finalPool;
-    sharedExamCode = candidates[crypto.randomInt(candidates.length)];
-  }
-
-  for (const stu of students) {
-    let chosenCode = sharedExamCode;
-    if (!chosenCode) {
-      const candidates =
-        finalPool.length > 1 && stu.assigned_exam_code
-          ? finalPool.filter((c) => c !== stu.assigned_exam_code)
-          : finalPool;
-      chosenCode = candidates[crypto.randomInt(candidates.length)];
-    }
-
-    updUser.run(chosenCode, stu.id);
-    distribution[chosenCode] = (distribution[chosenCode] || 0) + 1;
-
-    if (effectiveGrant > 0) {
-      grantDailyAttempts(stu.id, effectiveGrant, dateKey);
+  let grantedAttempt = false;
+  if (settings.rotateGrantIfExhausted) {
+    const quota = getUserDailyQuota(user.id);
+    if (quota.isExhausted) {
+      grantDailyAttempts(user.id, 1);
+      grantedAttempt = true;
     }
   }
-
-  db.prepare(`UPDATE exam_settings SET auto_assign_last_run_at = ?, updated_at = ? WHERE id = 1`).run(nowIso, nowIso);
-
-  const ins = db.prepare(`
-    INSERT INTO auto_assign_logs (
-      trigger_source, interval_hours, mode, exam_pool_json,
-      updated_users_count, granted_attempts, distribution_json, executed_at
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    triggerSource === 'manual' ? 'manual' : 'cron',
-    settings.autoAssignIntervalHours || 2,
-    effectiveMode,
-    JSON.stringify(finalPool),
-    students.length,
-    effectiveGrant,
-    JSON.stringify(distribution),
-    nowIso
-  );
-
-  const log = formatAutoAssignLogRow(
-    db.prepare(`SELECT * FROM auto_assign_logs WHERE id = ?`).get(ins.lastInsertRowid)
-  );
 
   return {
-    ok: true,
-    updatedUsersCount: students.length,
-    grantedAttempts: effectiveGrant,
-    distribution,
-    executedAt: nowIso,
-    log,
+    rotated: true,
+    previousExamCode,
+    newExamCode,
+    grantedAttempt,
+    user: findUserById(user.id),
   };
-}
-
-function formatAutoAssignLogRow(row) {
-  if (!row) return null;
-  let examPool = [];
-  let distribution = {};
-  try {
-    examPool = JSON.parse(row.exam_pool_json || '[]');
-  } catch {
-    examPool = [];
-  }
-  try {
-    distribution = JSON.parse(row.distribution_json || '{}');
-  } catch {
-    distribution = {};
-  }
-  return {
-    id: row.id,
-    triggerSource: row.trigger_source,
-    intervalHours: row.interval_hours,
-    mode: row.mode,
-    examPool,
-    updatedUsersCount: row.updated_users_count,
-    grantedAttempts: row.granted_attempts,
-    distribution,
-    executedAt: row.executed_at,
-  };
-}
-
-export function listAutoAssignLogs(limit = 20) {
-  return db
-    .prepare(`SELECT * FROM auto_assign_logs ORDER BY id DESC LIMIT ?`)
-    .all(Math.max(1, Math.min(100, Number(limit) || 20)))
-    .map(formatAutoAssignLogRow);
 }
 
 // --- Sessions & Safe Exam Browser (SEB) ---

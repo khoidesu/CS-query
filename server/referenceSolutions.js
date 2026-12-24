@@ -4,14 +4,16 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
-const SOLUTION_DIR = path.join(ROOT_DIR, 'solution', '2024-2025');
+const SOLUTION_DIR_NAME = fs.existsSync(path.join(ROOT_DIR, 'Solution')) ? 'Solution' : 'solution';
 
 /**
- * Extracts verified Câu 3.1 - 3.5 SQL queries directly from solution/2024-2025/25520918_de<code>.sql
- * so the solution/ directory is the single source of truth for DQL grading.
+ * Extracts verified Câu 3.1 - 3.5 SQL queries directly from Solution/2024-2025/25520918_de<code>.sql
+ * so the Solution/ directory is the single source of truth for DQL grading (Linux case-sensitive safe).
  */
 function loadDqlFromSolutionFile(examCode, customRelativePath = null, flexibleAliasQuestions = ['3.4']) {
-  const relPath = customRelativePath || path.join('solution', '2024-2025', `25520918_de${examCode}.sql`);
+  const relPath = customRelativePath
+    ? customRelativePath.replace(/^solution\//i, `${SOLUTION_DIR_NAME}/`)
+    : path.join(SOLUTION_DIR_NAME, '2024-2025', `25520918_de${examCode}.sql`);
   const filePath = path.join(ROOT_DIR, relPath);
   const text = fs.readFileSync(filePath, 'utf8');
   const out = {};
@@ -573,7 +575,7 @@ export const REFERENCE_SOLUTIONS = {
         desc: 'Trigger INSERT/UPDATE trên CTDICHVU đảm bảo NgaySuDung nằm trong [NgayCheckIn, NgayCheckOut]',
       },
     },
-    dql: loadDqlFromSolutionFile('25101', 'solution/2025-2026/de25101.sql', []),
+    dql: loadDqlFromSolutionFile('25101', 'Solution/2025-2026/de25101.sql', []),
   },
 
   '25102': {
@@ -635,6 +637,6 @@ export const REFERENCE_SOLUTIONS = {
         desc: 'Trigger INSERT/UPDATE trên DATPHONG đảm bảo NgayDat <= NgayCheckIn <= NgayCheckOut',
       },
     },
-    dql: loadDqlFromSolutionFile('25102', 'solution/2025-2026/de25102.sql', []),
+    dql: loadDqlFromSolutionFile('25102', 'Solution/2025-2026/de25102.sql', []),
   },
 };

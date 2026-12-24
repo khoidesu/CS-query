@@ -1,3 +1,4 @@
+import './loadEnv.js';
 import express from 'express';
 import cors from 'cors';
 import sql from 'mssql';
@@ -8,11 +9,6 @@ import JSZip from 'jszip';
 import { REFERENCE_SOLUTIONS } from './referenceSolutions.js';
 import { evaluateQuestion, formatCellValue, runTriggerBehavioralTest } from './grader.js';
 import { buildSebConfigXml, parseSebUserAgent, validateSebClient } from './seb.js';
-import {
-  getAutoAssignSchedulerStatus,
-  syncAutoAssignScheduler,
-  triggerAutoAssignNow,
-} from './scheduler.js';
 import {
   VALID_EXAM_CODES,
   QUESTION_POINTS,
@@ -51,6 +47,7 @@ import {
   listAllStudentRows,
   listAllUsersWithStats,
   purgeExpiredSessions,
+  rotateExamForUserOnLogin,
   sanitizeUser,
   setDailyLimitForUser,
   shuffleExamAssignments,
@@ -244,11 +241,25 @@ app.post('/api/auth/login', (req, res) => {
     }
 
     const settings = getExamSettings();
-    const enforceSingleSession = user.role === 'student' && settings.singleSessionOnly;
-    const session = createSession(user.id, {
+    let effectiveUser = user;
+    let rotatedExam = null;
+    if (user.role === 'student' && settings.rotateExamOnLogin) {
+      const rot = rotateExamForUserOnLogin(user.id, settings);
+      if (rot.rotated && rot.user) {
+        effectiveUser = rot.user;
+        rotatedExam = {
+          from: rot.previousExamCode,
+          to: rot.newExamCode,
+          grantedAttempt: rot.grantedAttempt,
+        };
+      }
+    }
+
+    const enforceSingleSession = effectiveUser.role === 'student' && settings.singleSessionOnly;
+    const session = createSession(effectiveUser.id, {
       ipAddress: req.ip,
       userAgent: req.headers['user-agent'] || '',
-      ttlHours: user.role === 'admin' ? 24 : 8,
+      ttlHours: effectiveUser.role === 'admin' ? 24 : 8,
       singleSession: enforceSingleSession,
     });
 
@@ -256,10 +267,11 @@ app.post('/api/auth/login', (req, res) => {
       ok: true,
       token: session.token,
       expiresAt: session.expiresAt,
-      user: sanitizeUser(user),
+      user: sanitizeUser(effectiveUser),
       settings,
-      allowedExamCodes: getAllowedExamsForUser(user, settings),
-      dailyQuota: getUserDailyQuota(user.id),
+      allowedExamCodes: getAllowedExamsForUser(effectiveUser, settings),
+      dailyQuota: getUserDailyQuota(effectiveUser.id),
+      rotatedExam,
     });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
@@ -1197,7 +1209,6 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req, res) => {
   try {
     const stats = getAdminOverviewStats();
     const settings = getExamSettings({ includeSecrets: true });
-    const scheduler = getAutoAssignSchedulerStatus();
     let sqlStatus = { ok: false, databases: [], userDbCount: 0, refDbCount: 0, error: null };
     try {
       const dbs = await listSqlServerDatabases();
@@ -1216,7 +1227,6 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req, res) => {
       ok: true,
       stats,
       settings,
-      scheduler,
       sqlStatus,
       sqliteDbPath: getSqliteDbPath(),
       questionPoints: QUESTION_POINTS,
@@ -1230,28 +1240,13 @@ app.get('/api/admin/settings', requireAuth, requireAdmin, (_req, res) => {
   res.json({
     ok: true,
     settings: getExamSettings({ includeSecrets: true }),
-    scheduler: getAutoAssignSchedulerStatus(),
   });
 });
 
 app.put('/api/admin/settings', requireAuth, requireAdmin, (req, res) => {
   try {
     const settings = updateExamSettings(req.body || {});
-    const scheduler = syncAutoAssignScheduler();
-    res.json({ ok: true, settings, scheduler });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
-  }
-});
-
-app.get('/api/admin/auto-assign/status', requireAuth, requireAdmin, (_req, res) => {
-  res.json({ ok: true, scheduler: getAutoAssignSchedulerStatus() });
-});
-
-app.post('/api/admin/auto-assign/run-now', requireAuth, requireAdmin, (_req, res) => {
-  try {
-    const result = triggerAutoAssignNow();
-    res.json({ ok: true, ...result });
+    res.json({ ok: true, settings });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
@@ -1527,8 +1522,19 @@ try {
 }
 
 const PORT = Number(process.env.PORT || 3001);
-app.listen(PORT, () => {
-  console.log(`CS Query Multi-User API listening on http://localhost:${PORT}`);
+const HOST = process.env.HOST || '0.0.0.0';
+const server = app.listen(PORT, HOST, () => {
+  console.log(`CS Query Multi-User API listening on http://${HOST}:${PORT}`);
   console.log(`SQLite accounts & exams DB: ${getSqliteDbPath()}`);
-  syncAutoAssignScheduler();
 });
+
+function gracefulShutdown(signal) {
+  console.log(`\n[Server] Nhận tín hiệu ${signal}, đang đóng kết nối an toàn...`);
+  server.close(() => {
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(1), 5000).unref();
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
